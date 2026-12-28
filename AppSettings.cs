@@ -13,7 +13,9 @@ namespace TouchpadMonitor {
         public int Release=110;
         public int Threshold=18;
         public bool Lightweight=true;
-        public bool Uncoalesced=true;
+        public bool Uncoalesced=false;
+        public bool SoftStart=true;
+        public bool XCorrection=true;
         public bool CloseToTray=true;
         public bool AutoEnable=false;
 
@@ -57,16 +59,20 @@ namespace TouchpadMonitor {
             string path=Path.Combine(dir,"settings.xml"), warning;
             try {
                 var defaults=Load(path,out warning);
-                if(defaults.Mode!="Smooth" || defaults.AutoEnable || !defaults.CloseToTray || warning!="")
+                if(defaults.Mode!="Smooth" || defaults.AutoEnable || !defaults.CloseToTray || defaults.Uncoalesced || !defaults.SoftStart || !defaults.XCorrection || warning!="")
                     throw new InvalidOperationException("Default settings failed");
-                defaults.Speed=81; defaults.Release=70; defaults.Mode="Direct"; defaults.AutoEnable=true; defaults.CloseToTray=false;
+                defaults.Speed=81; defaults.Release=70; defaults.Mode="Direct"; defaults.AutoEnable=true; defaults.CloseToTray=false; defaults.SoftStart=false; defaults.Uncoalesced=true; defaults.XCorrection=false;
                 Save(path,defaults);
                 var saved=Load(path,out warning);
-                if(saved.Mode!="Direct"||saved.Speed!=81||saved.Release!=70||!saved.AutoEnable||saved.CloseToTray||warning!="")
+                if(saved.Mode!="Direct"||saved.Speed!=81||saved.Release!=70||!saved.AutoEnable||saved.CloseToTray||saved.SoftStart||!saved.Uncoalesced||saved.XCorrection||warning!="")
                     throw new InvalidOperationException("Settings round-trip failed");
                 saved.Speed=999; saved.Mode="INVALID"; Save(path,saved);
                 saved=Load(path,out warning);
                 if(saved.Mode!="Smooth"||saved.Speed!=200||warning!="") throw new InvalidOperationException("Settings validation failed");
+                File.WriteAllText(path,"<AppSettings><Mode>Smooth</Mode><Threshold>10</Threshold><Uncoalesced>false</Uncoalesced></AppSettings>");
+                saved=Load(path,out warning);
+                if(!saved.SoftStart||!saved.XCorrection||saved.Uncoalesced||saved.Threshold!=10||warning!="")
+                    throw new InvalidOperationException("v0.4 settings migration failed");
                 File.WriteAllText(path,"not xml");
                 saved=Load(path,out warning);
                 if(saved.Mode!="Smooth"||saved.AutoEnable||warning=="") throw new InvalidOperationException("Corruption recovery failed");

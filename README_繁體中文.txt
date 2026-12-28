@@ -1,13 +1,78 @@
-﻿ThreeFinger Drag v0.4 — 第四階段：桌面工具封裝
-=============================================
+﻿ThreeFinger Drag v0.4.3 — X 軸位移異常校正版
+================================================
+
+本版以 v0.4.2 診斷版（已修正 CS0136 編譯命名衝突）為基礎。
+之前的 12 組手勢診斷中，7 組水平拖曳有 29 筆異常位移，
+異常時三指各自的 X 軸差值均為 8 的倍數，Y 軸無同類異常。
+這是可辨識的輸入特徵，尚不能確定是韌體、驅動或其他底層原因，
+故本版採用可關閉的裝置特定校正，不更改驅動、不全域改變速度。
+
+X-axis correction（預設勾選）：
+- 僅在 VID 04F3、PID 31C0、裝置版本 2、14 字節輸入報告、
+  X 座標比例為 1，並且不是 Legacy 模式時生效。其他裝置不套用。
+- 僅在三指準備期間及成功起拖後 250ms 內，根據有效 HID 掃描間隔、
+  前兩筆同方向速度、三根手指 X 軸的 8 倍數特徵及突然速度改變
+  識別疑似爆發段。符合規則的 X 差值除以 8；不符合者完全保留。
+- 不修改 Y 軸差值、Smooth 濾波器、Gain、正常位移、原始 HID 座標
+  或持續拖曳。僅修改符合條件的輸出前 X 軸差值，不回補刪除位移。
+- 判斷條件刻意保守，少見快速真實位移可能碰巧符合規則；
+  亦無法保證尚未觀察到的異常都可偵測。若手感變差，關閉選項即可。
+- 內建自我測試含正常、快速非量化、斜向、時序失效、左右爆發、
+  缺少基線、控制器錨點及設定檔遷移等案例。
+- 離線以相同校正規則重算既有 12 組手勢資料，29/29 筆已知異常
+  通過偵測，其他有可比對差值的資料未被修改。這是 Python 等效
+  規則驗證，不等於已在 Windows 編譯、實際執行或證實手感改善。
+
+升級及 A/B 測試：
+1. 完全退出舊版；另解壓縮新版 ZIP，雙擊 Build-EXE.cmd。
+2. 成功後啟動 dist\ThreeFingerDrag.exe，視窗標題為 v0.4.3。
+   保留既有 Speed、Threshold、Release、Smooth、Soft Start 等個人設定。
+3. 尚未 Enable drag 時，於底部 Save report... / Show diagnostics
+   旁確認 X-axis correction 勾選。若觸控板符合上方條件即允許調整。
+4. 先啟用測試慢速/快速向左、向右、上下、中途停住繼續，
+   並確認一般快速移動沒有變遲鈍。每次抬起三指間隔一秒。
+5. X-fix 數字代表本次啟用期間已校正的 frame 數。
+   暫時 Disable drag 後取消 X-axis correction，再啟用做對照，
+   其他設定完全相同。本選項會儲存。
+6. 如需回報：停止拖曳後勾選 Trace start (test)，保持 X-axis
+   correction 開啟，Enable drag，再測 5~8 次（特別是快速左右）。
+   直接按 Save report... 匯出 ThreeFingerDrag-v043-report.txt。
+   存檔前請勿再次 Enable drag（會清掉前一輪診斷與計數）。
+   Trace start 預設關閉，只在測試時使用，會額外讀取游標位置。
+   報告有 xfix=applied/pass、raw_scaled、corrected、filter_in、out，
+   以及校正 frame 及 burst 統計。診斷資料不會自動寫入或上傳。
+7. 若新版使用滿意，可備份舊 EXE、完全退出後覆蓋原固定路徑。
+   若不滿意，可關閉 X-axis correction 或直接使用原版。
+
+本包為 Windows 原始碼與一次性 EXE 建置器，沒有預先編譯 EXE。
+目前環境沒有 Windows C# 編譯器，已檢查來源、封裝及等效規則，
+Windows 編譯、自我測試及觸控板手感仍需實際驗證。
+
+以下保留 v0.4.1 原有設定與功能的說明（適用 v0.4.3）：
 
 依你的實測手感排序 Smooth > Direct > Balanced，本版採用
 Smooth 為首次啟動與 Restore defaults 的預設模式。
-其他模式、v0.3 位移演算法與所有安全停止機制皆保留。
+本版保留 Smooth 原有的持續拖曳濾波，並加入：
+- Soft Start（預設開啟）：起拖門檻不再一次全部轉成滑鼠位移；
+  第一筆傳入濾波器的位移上限為 4 個像素，接下來約 28ms
+  平順恢復正常速度。吃掉的初始位移不會在後面補發。
+  拖曳中途停住再移動、或釋放寬限期內續拖，不會重新觸發起步。
+  Direct / Balanced 也可用；Legacy 不套用。
+- Uncoalesced moves 預設關閉，讓 Windows 合併滑鼠移動訊息，
+  以改善調整視窗大小的體感。保留手動開啟選項。
+- 單次滑鼠注入失敗或 HID 不完整時，先取消該次手勢並安全釋放；
+  確認釋放成功且收到完整的全手指離開畫面後，才接受下一次手勢。
+  如果放開滑鼠失敗，仍停用並重試放開，不會自動重新啟用。
+- 視窗標題顯示 Administrator 或 Standard；系統匣提供
+  Restart as administrator...（需同帳號並確認 Windows UAC）。
+- 診斷報告新增程序 CPU 平均/峰值：僅最新啟用期間內有移動
+  注入的約一秒採樣區間，依邏輯處理器總數正規化。
+  此值不是整台電腦的 CPU，也不包含 DWM 或被拖動的應用程式。
+  採樣區間不足時顯示 N/A。
 
 第一次啟動（在 Windows 10/11）
 ------------------------------
-1. 完全結束 v0.1、v0.2、v0.3 以及 FastGestures。
+1. 完全結束舊版 ThreeFinger Drag 及 FastGestures。
 2. 保留 Windows 觸控板三指滑動及點選都設為「無」。
 3. 將整個 ZIP 解壓縮到固定資料夾（例如 D:\Tools\ThreeFingerDrag）。
 4. 雙擊 Run-ThreeFingerDrag.cmd。
@@ -17,9 +82,16 @@ Smooth 為首次啟動與 Restore defaults 的預設模式。
 5. 以後直接雙擊 dist\ThreeFingerDrag.exe 即可，
    不再需要 PowerShell、CMD、原始碼或再次編譯。EXE 仍使用
    Windows 內建的 .NET Framework（非跨平台自包含檔案）。
-6. 確認預設 Motion mode = Smooth，勾選 Enable drag，開始使用。
+6. 確認 Motion mode = Smooth、Soft Start 已勾選、
+   Uncoalesced moves 未勾選，勾選 Enable drag，開始使用。
    如果你已調整過本版設定，之後會使用你的上次設定，而不是每次
-   強制改回 Smooth。
+   強制改回 Smooth。v0.4 的已儲存選項（包含 Uncoalesced）
+   原樣保留；新欄位 Soft Start 預設開啟。還原預設才套用全部新預設。
+
+從舊版升級：先在新資料夾執行 Build-EXE.cmd，確認成功後，
+從舊版系統匣 Exit，備份原 EXE，將新版 dist\ThreeFingerDrag.exe
+複製到原本 EXE 路徑覆蓋。維持原啟動路徑及個人設定。
+也可保留兩個 EXE 以便比較，但請勿同時執行。
 
 此交付是原始碼與一次性 Windows EXE 建置器，並非預編譯 EXE：
 製作環境沒有 Windows 或可用 C# 編譯器，無法在此直接產出並驗證
@@ -32,12 +104,13 @@ Windows EXE。若編譯或自我測試失敗，視窗會顯示錯誤；請截圖
 Enable drag：啟用或停用手勢，Ctrl+Alt+F10 全域緊急停止。
 Motion mode：Smooth 預設；Direct、Balanced、Legacy v0.2 仍可選。
 Speed %：55；Release ms：110；Threshold：18。
-Uncoalesced moves 與 Lightweight diagnostics 預設啟用。
+Uncoalesced moves 預設關閉；Soft Start、Lightweight diagnostics、X-axis correction 預設啟用（校正僅限符合的裝置）。
 更改動作參數前請先停用拖曳；更改後設定自動儲存。
 Show diagnostics：顯示先前的座標、觸控數、HID 封包等偵測介面。
 Save report...：先停止拖曳，再儲存 TXT 診斷報告。
 Restore defaults：停止拖曳並重設動作設定為 Smooth/55/110/18，
-                   關閉 Start enabled，恢復 Close/minimize to tray；
+                   關閉 Start enabled 與 Uncoalesced moves，恢復 Soft Start、
+                   Lightweight diagnostics 與 Close/minimize to tray；
                    不變更 Run at sign-in（保留你的啟動選擇）。
 
 系統匣（工作列右下角，可能藏在 ^ 展開圖示中）
@@ -65,7 +138,7 @@ Run at sign-in：勾選並確認，在你登入 Windows 時自動啟動至系統
 Start enabled：勾選並確認後，下次啟動會直接啟用拖曳，不再每次詢問；
   請先確定三指原生手勢已設為無，且你確實需要此行為。
   若觸控板/緊急快捷鍵未準備好，會保持停用，要手動啟用。
-  Windows 鎖定、顯示配置變動、錯誤等安全停止後不會自動重啟拖曳。
+  Windows 鎖定、顯示配置變動、無法釋放按鍵等安全停止後不會自動重啟拖曳。
 正常關閉不會新增或更改登入的啟動設定。
 想取消自動啟動：取消 Run at sign-in，或者雙擊 Remove-Startup.cmd
 並按 Y，只移除 ThreeFingerDrag 的啟動登錄值。
@@ -74,13 +147,18 @@ Start enabled：勾選並確認後，下次啟動會直接啟用拖曳，不再�
 --------
 %LOCALAPPDATA%\ThreeFingerDrag\settings.xml
 儲存模式、速度、釋放延遲、門檻、診斷選項、關閉至系統匣、
-Start enabled。開機登入選項以實際登錄值為準。
+Start enabled、Soft Start、X-axis correction。開機登入選項以實際登錄值為準。
 設定檔只存在本機，程式不連網、不自動上傳診斷資料。
 若設定損毀，會回到安全預設（Smooth、拖曳預設停用）。
 
 建議驗收
 --------
-A. 第一次開啟，確認 Smooth 預設與原本 v0.3 相同手感。
+A. 在記事本等非重要視窗，快速向左/右三指拖曳、慢速拖曳、
+   上下拖曳，再中途停住繼續。比較 Soft Start 開與關
+   （切換前先 Disable drag），其他設定完全相同。
+   起步位移有刻意少量減少，請確認沒有感覺明顯延遲。
+   取消 Uncoalesced moves，測試連續改變視窗大小。
+   拖曳至少 30 秒再 Save report，檢查 Process CPU 數字。
 B. 修改 Speed 等，再關閉（從系統匣 Exit）及重新啟動，
    確認設定保留。
 C. 啟用後點 X / 最小化，確認仍能拖曳記事本。
@@ -96,9 +174,15 @@ G. 可用 Show diagnostics / Save report... 檢查觸控數與輸入失敗資訊
 再從系統匣 Exit，刪除解壓縮資料夾。若要清除個人設定，可另外
 刪除 %LOCALAPPDATA%\ThreeFingerDrag\settings.xml。
 不需卸載驅動或服務，沒有安裝常駐服務。
-SendInput 受 Windows 權限限制，無法保證控制管理員視窗或安全桌面。
+SendInput 受 Windows 權限限制，普通權限無法保證控制管理員視窗。
+可由系統匣手動要求提升權限，或從檔案右鍵以系統管理員身分執行。
+登入自動啟動不要求提升權限；不繞過 UAC，也不保證控制安全桌面。
+清理工具若停止整個程序，留在系統匣的圖示可能只是未更新的殘影；
+程式無法在自己被終止後自我重啟。本版不新增服務或守護程序。
+若確定清理工具終止本程式，可在該工具自身設定加入例外（若支援），
+或手動重開 EXE。如果只是輸入註冊失效，可試 Rescan 再 Enable。
 強制終止程式、系統凍結或 UAC 等情境無法保證釋放模擬按鍵。
 若異常先 Ctrl+Alt+F10，回到一般桌面，必要時實際按一次滑鼠主鍵。
-已沿用使用者驗證的 v0.3 Smooth 演算法，並做來源結構檢查、
-封裝檢查及建置腳本/內建測試準備；此次尚未在 Windows 實際編譯、
-重啟或驗證系統匣、登入啟動與設定儲存的操作。
+已做來源結構檢查、封裝檢查及建置腳本/內建測試準備；
+本次無 Windows 編譯器及實體觸控板，尚未實際編譯或驗證
+新版手感、CPU、UAC 提權、系統匣及真實硬體上的恢復情況。

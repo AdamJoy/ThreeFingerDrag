@@ -11,6 +11,14 @@ using System.Windows.Forms;
 namespace TouchpadMonitor {
     public static class Program {
         internal static uint ShowMessage;
+        internal static bool IsElevated {
+            get {
+                try {
+                    using(var identity=System.Security.Principal.WindowsIdentity.GetCurrent())
+                        return new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                } catch { return false; }
+            }
+        }
         [STAThread]
         public static int Main(string[] args) {
             Application.EnableVisualStyles();
@@ -24,7 +32,7 @@ namespace TouchpadMonitor {
                 using(var mutex=new System.Threading.Mutex(false,@"Local\ThreeFingerDrag-v02")) {
                     bool acquired=false;
                     try {
-                        try { acquired=mutex.WaitOne(0); } catch(System.Threading.AbandonedMutexException) { acquired=true; }
+                        try { acquired=mutex.WaitOne(args.Any(x=>x=="--admin-restart")?15000:0); } catch(System.Threading.AbandonedMutexException) { acquired=true; }
                         ShowMessage=Native.RegisterWindowMessage("ThreeFingerDrag.ShowSettings.04");
                         if(!acquired) {
                             if(ShowMessage!=0) Native.PostMessage(new IntPtr(0xffff),ShowMessage,IntPtr.Zero,IntPtr.Zero);
@@ -148,6 +156,8 @@ namespace TouchpadMonitor {
 
     internal sealed class Pad : IDisposable {
         internal readonly IntPtr Handle;
+        private readonly bool correctionDevice;
+        internal bool SupportsXCorrection { get { return correctionDevice && Cap.InputLength==14 && Math.Abs(CoordinateScale-1.0)<0.000001 && ParseError==""; } }
         internal readonly string Name;
         internal Native.Caps Cap;
         internal Native.ValueCaps[] Values = new Native.ValueCaps[0];
@@ -171,6 +181,7 @@ namespace TouchpadMonitor {
 
         internal Pad(IntPtr handle, Native.DeviceInfo info) {
             Handle = handle;
+            correctionDevice=info.Vendor==0x04F3 && info.Product==0x31C0 && info.Version==2;
             Name = String.Format("Touchpad {0:X4}:{1:X4} / v{2} / #{3:X}", info.Vendor, info.Product, info.Version, handle.ToInt64());
             try {
                 uint size=0;
@@ -335,7 +346,7 @@ namespace TouchpadMonitor {
             MotionMode chosen;
             if(!Enum.TryParse<MotionMode>(a.Mode,out chosen)) chosen=MotionMode.Smooth;
             mode.SelectedIndex=(int)chosen; gain.Value=a.Speed; delay.Value=a.Release; threshold.Value=a.Threshold;
-            quiet.Checked=a.Lightweight; noCoalesce.Checked=a.Uncoalesced; closeToTray.Checked=a.CloseToTray; autoEnable.Checked=a.AutoEnable;
+            quiet.Checked=a.Lightweight; noCoalesce.Checked=a.Uncoalesced; softStart.Checked=a.SoftStart; xCorrection.Checked=a.XCorrection; closeToTray.Checked=a.CloseToTray; autoEnable.Checked=a.AutoEnable;
             savedMessage=warning==""?"Settings loaded.":warning;
             loadingSettings=false;
             ReadStartup();
@@ -344,7 +355,7 @@ namespace TouchpadMonitor {
             if(loadingSettings) return;
             try {
                 AppSettings a=new AppSettings{Mode=ChosenMode.ToString(),Speed=(int)gain.Value,Release=(int)delay.Value,Threshold=(int)threshold.Value,
-                    Lightweight=quiet.Checked,Uncoalesced=noCoalesce.Checked,CloseToTray=closeToTray.Checked,AutoEnable=autoEnable.Checked};
+                    Lightweight=quiet.Checked,Uncoalesced=noCoalesce.Checked,SoftStart=softStart.Checked,XCorrection=xCorrection.Checked,CloseToTray=closeToTray.Checked,AutoEnable=autoEnable.Checked};
                 SettingsStore.Save(SettingsStore.FilePath,a);
                 savedMessage="Settings saved locally.";
             } catch(Exception ex) { savedMessage="Save failed: "+ex.Message; AddDragEvent(savedMessage); }
@@ -378,7 +389,7 @@ namespace TouchpadMonitor {
             StopDrag("Restore defaults.");
             loadingSettings=true;
             mode.SelectedIndex=(int)MotionMode.Smooth; gain.Value=55; delay.Value=110; threshold.Value=18;
-            noCoalesce.Checked=quiet.Checked=closeToTray.Checked=true; autoEnable.Checked=false;
+            noCoalesce.Checked=false; softStart.Checked=xCorrection.Checked=quiet.Checked=closeToTray.Checked=true; autoEnable.Checked=false;
             loadingSettings=false; PersistSettings(); SyncDragControls();
         }
         private void CreateTray() {
@@ -395,6 +406,7 @@ namespace TouchpadMonitor {
             };
             trayMenu.Items.Add(toggleItem);
             trayMenu.Items.Add("Stop (Ctrl+Alt+F10)",null,delegate { StopDrag("Stopped from system tray."); });
+            if(!Program.IsElevated) trayMenu.Items.Add("Restart as administrator...",null,delegate { ShowSettings(); RestartElevated(); });
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("Exit ThreeFinger Drag",null,delegate { ExitApp(); });
             tray.ContextMenuStrip=trayMenu;
@@ -410,6 +422,20 @@ namespace TouchpadMonitor {
             if(!tray.Visible || enablePrompt || exiting) return;
             if(drag.ButtonOwned) StopDrag("Hide window while button held.");
             Hide(); // keep the HWND and Raw Input registration alive
+        }
+        private void RestartElevated() {
+            if(Program.IsElevated || exiting) return;
+            if(MessageBox.Show(this,"Restart with administrator rights? Windows will show a UAC prompt. Use the same Windows account. Dragging will stop before restarting.",
+                "Restart as administrator",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
+            StopDrag("Restart requested.");
+            if(drag.ButtonOwned) { MessageBox.Show(this,"Mouse release is pending. Wait before restarting."); return; }
+            try {
+                var info=new ProcessStartInfo(Application.ExecutablePath,"--admin-restart") { UseShellExecute=true,Verb="runas",WorkingDirectory=Path.GetDirectoryName(Application.ExecutablePath) };
+                using(var child=Process.Start(info)) {
+                    if(child==null) throw new InvalidOperationException("Windows did not start a new process.");
+                }
+                ExitApp();
+            } catch(Exception ex) { MessageBox.Show(this,"Restart not completed. Dragging remains disabled.\r\n"+ex.Message,"ThreeFinger Drag"); }
         }
         private void ExitApp() {
             exiting=true; Close();
@@ -433,14 +459,44 @@ namespace TouchpadMonitor {
                 if(result!=DialogResult.Yes || promptCanceled || !CanEnable) { StopDrag("Enable canceled."); return; }
             }
             drag.Gain=(double)gain.Value/100.0; drag.DelayMs=(int)delay.Value; drag.Threshold=(double)threshold.Value;
-            drag.Mode=ChosenMode; output.PixelMode=drag.Mode!=MotionMode.Legacy; output.NoCoalesce=drag.Mode!=MotionMode.Legacy&&noCoalesce.Checked;
-            AddDragEvent("Mode="+drag.Mode+" gain="+drag.Gain+" no-coalesce="+output.NoCoalesce+" lightweight="+quiet.Checked);
-            drag.Enable(Now); SyncDragControls();
+            drag.Mode=ChosenMode; drag.SoftStart=softStart.Checked;
+            drag.XCorrectionEnabled=xCorrection.Checked&&Selected!=null&&Selected.SupportsXCorrection&&drag.Mode!=MotionMode.Legacy; output.PixelMode=drag.Mode!=MotionMode.Legacy; output.NoCoalesce=drag.Mode!=MotionMode.Legacy&&noCoalesce.Checked;
+            AddDragEvent("Mode="+drag.Mode+" gain="+drag.Gain+" soft-start="+drag.SoftStart+" x-correction="+drag.XCorrectionEnabled+" no-coalesce="+output.NoCoalesce+" lightweight="+quiet.Checked);
+            drag.Trace.Enabled=traceStart.Checked; drag.Enable(Now); ResetCpuMeasurement(); SyncDragControls();
         }
         private readonly WindowsMouse output=new WindowsMouse();
         private readonly ComboBox mode=new ComboBox { DropDownStyle=ComboBoxStyle.DropDownList,Width=165 };
         private readonly CheckBox quiet=new CheckBox{Text="Lightweight diagnostics",Checked=true,AutoSize=true};
-        private readonly CheckBox noCoalesce=new CheckBox{Text="Uncoalesced moves",Checked=true,AutoSize=true};
+        private readonly CheckBox noCoalesce=new CheckBox{Text="Uncoalesced moves",Checked=false,AutoSize=true};
+        private readonly CheckBox softStart=new CheckBox{Text="Soft Start",Checked=true,AutoSize=true};
+        private readonly CheckBox xCorrection=new CheckBox{Text="X-axis correction",Checked=true,AutoSize=true,Padding=new Padding(4,5,0,0)};
+        private readonly CheckBox traceStart=new CheckBox{Text="Trace start (test)",Checked=false,AutoSize=true,Padding=new Padding(4,5,0,0)};
+        private long cpuWall,cpuMoves;
+        private double cpuLast,cpuActiveTotal,cpuActiveMax;
+        private int cpuActiveSamples;
+        private bool cpuAvailable;
+        private double ProcessCpuMilliseconds() {
+            using(var p=Process.GetCurrentProcess()) return p.TotalProcessorTime.TotalMilliseconds;
+        }
+        private void ResetCpuMeasurement() {
+            cpuActiveTotal=cpuActiveMax=0; cpuActiveSamples=0; cpuWall=Now; cpuMoves=drag.Moves;
+            try { cpuLast=ProcessCpuMilliseconds(); cpuAvailable=true; }
+            catch { cpuAvailable=false; }
+        }
+        private void SampleCpu(long now) {
+            if(!drag.Enabled || !cpuAvailable || now-cpuWall<1000) return;
+            try {
+                double current=ProcessCpuMilliseconds();
+                double percent=Math.Max(0,(current-cpuLast)/(now-cpuWall)*100/Environment.ProcessorCount);
+                if(drag.Moves!=cpuMoves) {
+                    cpuActiveTotal+=percent; cpuActiveMax=Math.Max(cpuActiveMax,percent); cpuActiveSamples++;
+                }
+                cpuWall=now; cpuMoves=drag.Moves; cpuLast=current;
+            } catch { cpuAvailable=false; }
+        }
+        private string CpuSummary {
+            get { return cpuActiveSamples==0?"N/A":String.Format("avg {0:F2}% | peak {1:F2}% | {2} intervals",cpuActiveTotal/cpuActiveSamples,cpuActiveMax,cpuActiveSamples); }
+        }
         private IntPtr rawBuffer=IntPtr.Zero;
         private int rawCapacity;
         private readonly Label timingLabel=new Label{AutoSize=true,Padding=new Padding(6,6,0,0)};
@@ -470,7 +526,8 @@ namespace TouchpadMonitor {
             enable.Enabled=CanEnable;
             // Always permit turning an enabled gesture off.
             if(drag.Enabled) enable.Enabled=true;
-            gain.Enabled=delay.Enabled=threshold.Enabled=mode.Enabled=quiet.Enabled=noCoalesce.Enabled=!drag.Enabled && !drag.ButtonOwned;
+            gain.Enabled=delay.Enabled=threshold.Enabled=mode.Enabled=quiet.Enabled=noCoalesce.Enabled=softStart.Enabled=traceStart.Enabled=!drag.Enabled && !drag.ButtonOwned;
+            xCorrection.Enabled=!drag.Enabled&&!drag.ButtonOwned&&Selected!=null&&Selected.SupportsXCorrection&&ChosenMode!=MotionMode.Legacy;
             if(toggleItem!=null) {
                 toggleItem.Text=drag.Enabled?"Disable drag":"Enable drag";
                 toggleItem.Checked=drag.Enabled; toggleItem.Enabled=drag.Enabled||CanEnable;
@@ -478,7 +535,7 @@ namespace TouchpadMonitor {
                 if(tray.Text!=text) tray.Text=text;
             }
             dragStatus.ForeColor=drag.Enabled?Color.FromArgb(0,105,78):Color.FromArgb(115,61,25);
-            dragStatus.Text=drag.State+" | "+drag.Note+"\r\nMouse down: "+drag.Starts+"   up: "+drag.Ends+"   move: "+drag.Moves+"   errors: "+drag.Failures+
+            dragStatus.Text=drag.State+" | "+drag.Note+"\r\nMouse down: "+drag.Starts+"   up: "+drag.Ends+"   move: "+drag.Moves+"   errors: "+drag.Failures+"   X-fix: "+drag.XCorrection.CorrectedFrames+
                 (drag.ButtonOwned?"   BUTTON HELD":"")+"   Emergency: Ctrl+Alt+F10"+(hotkeyRegistered?"":" (unavailable)");
         }
         private readonly Queue<string> samples=new Queue<string>();
@@ -496,7 +553,7 @@ namespace TouchpadMonitor {
         internal MonitorForm(bool startInTray) {
             initialTray=startInTray;
             drag=new DragController(output,AddDragEvent);
-            Text="ThreeFinger Drag | v0.4";
+            Text="ThreeFinger Drag | v0.4.3"+(Program.IsElevated?" (Administrator)":" (Standard)");
             ClientSize=new Size(950,440); MinimumSize=new Size(850,475);
             Font=new Font("Segoe UI",10); BackColor=Color.White;
             var root=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=12, Padding=new Padding(18) };
@@ -518,7 +575,7 @@ namespace TouchpadMonitor {
             root.Controls.Add(title,0,0);
             var bar=new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false };
             selector.DropDownStyle=ComboBoxStyle.DropDownList; selector.Width=410;
-            bar.Controls.Add(selector); bar.Controls.Add(MakeButton("Rescan",delegate { StopDrag("Rescan"); Scan(); })); bar.Controls.Add(MakeButton("Reset",delegate { StopDrag("Reset"); total=0; samples.Clear(); rawSamples.Clear(); foreach(var p in pads.Values) p.Reset(); RefreshView(); }));
+            bar.Controls.Add(selector); bar.Controls.Add(MakeButton("Rescan",delegate { StopDrag("Rescan"); Register(); Scan(); SyncDragControls(); })); bar.Controls.Add(MakeButton("Reset",delegate { StopDrag("Reset"); total=0; samples.Clear(); rawSamples.Clear(); foreach(var p in pads.Values) p.Reset(); RefreshView(); }));
             root.Controls.Add(bar,0,1);
             status.Dock=DockStyle.Fill; status.ForeColor=Color.FromArgb(38,79,110); root.Controls.Add(status,0,2);
             var metrics=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=2 };
@@ -537,6 +594,7 @@ namespace TouchpadMonitor {
             settings.Controls.Add(delay);
             settings.Controls.Add(new Label{Text="Threshold",AutoSize=true,Padding=new Padding(8,6,0,0)});
             settings.Controls.Add(threshold);
+            settings.Controls.Add(softStart);
             settings.Controls.Add(MakeButton("STOP",delegate { StopDrag("Stopped manually."); }));
             root.Controls.Add(settings,0,4);
             var tuning=new FlowLayoutPanel { Dock=DockStyle.Fill,WrapContents=false };
@@ -555,8 +613,7 @@ namespace TouchpadMonitor {
             root.Controls.Add(raw,0,10);
             var bottom=new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false };
             bottom.Controls.Add(MakeButton("Save report...",delegate { SaveReport(); }));
-            diagnosticsButton=MakeButton("Show diagnostics",delegate { ToggleDiagnostics(!diagnosticsVisible); }); bottom.Controls.Add(diagnosticsButton);
-            bottom.Controls.Add(new Label { Text="Ctrl+Alt+F10 to stop | Open or exit from the system tray", AutoSize=true, Padding=new Padding(8,8,0,0) });
+            diagnosticsButton=MakeButton("Show diagnostics",delegate { ToggleDiagnostics(!diagnosticsVisible); }); bottom.Controls.Add(diagnosticsButton); bottom.Controls.Add(xCorrection); bottom.Controls.Add(traceStart);
             root.Controls.Add(bottom,0,11);
             ToggleDiagnostics(false);
             LoadSettings();
@@ -567,11 +624,13 @@ namespace TouchpadMonitor {
                 if(!enable.Checked) StopDrag("Disabled manually.");
                 else RequestEnable(true);
             };
-            mode.SelectedIndexChanged+=delegate { PersistSettings(); };
+            mode.SelectedIndexChanged+=delegate { PersistSettings(); SyncDragControls(); };
             gain.ValueChanged+=delegate { PersistSettings(); };
             delay.ValueChanged+=delegate { PersistSettings(); };
             threshold.ValueChanged+=delegate { PersistSettings(); };
             noCoalesce.CheckedChanged+=delegate { PersistSettings(); };
+            softStart.CheckedChanged+=delegate { PersistSettings(); };
+            xCorrection.CheckedChanged+=delegate { PersistSettings(); };
             quiet.CheckedChanged+=delegate { PersistSettings(); };
             closeToTray.CheckedChanged+=delegate { PersistSettings(); };
             autoEnable.CheckedChanged+=delegate {
@@ -587,6 +646,7 @@ namespace TouchpadMonitor {
             timer.Interval=25; timer.Tick+=delegate {
                 drag.Tick(Now);
                 long now=Now;
+                SampleCpu(now);
                 bool foreground=Visible && Form.ActiveForm==this && WindowState!=FormWindowState.Minimized;
                 int refreshInterval=drag.Enabled&&quiet.Checked?(foreground?200:1000):100;
                 if(now-lastRefresh>=refreshInterval) {
@@ -692,7 +752,7 @@ namespace TouchpadMonitor {
                     bool sampleRaw=!drag.Enabled || !quiet.Checked || pad.Reports%8==0;
                     pad.Process(packet,sampleRaw); total++;
                     if(drag.Enabled && pad==Selected && pad.Incomplete!=previousIncomplete)
-                        StopDrag("Incomplete HID frame: drag disabled for safety.");
+                        drag.CancelGesture("Incomplete HID frame: wait for lift.",Now);
                     if(drag.Enabled && pad==Selected && pad.PhysicalClick==true && drag.ButtonOwned)
                         StopDrag("Physical touchpad click during drag.");
                     if(sampleRaw) {
@@ -745,19 +805,28 @@ namespace TouchpadMonitor {
         }
         private void SaveReport() {
             StopDrag("Saving diagnostic report.");
-            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v04-report.txt",OverwritePrompt=true}) {
+            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v043-report.txt",OverwritePrompt=true}) {
                 if(dialog.ShowDialog(this)!=DialogResult.OK) return;
                 var sb=new StringBuilder();
-                sb.AppendLine("ThreeFinger Drag 0.4 diagnostic | "+DateTime.Now.ToString("s"));
+                sb.AppendLine("ThreeFinger Drag 0.4.3 diagnostic | "+DateTime.Now.ToString("s"));
+                sb.AppendLine("Privilege: "+(Program.IsElevated?"Administrator":"Standard"));
                 sb.AppendLine("Windows: "+Environment.OSVersion+" | 64-bit OS: "+Environment.Is64BitOperatingSystem);
                 sb.AppendLine(registrationMessage+" | Detected pads: "+pads.Count+" | Total: "+total);
                 sb.AppendLine("Last error: "+lastError);
-                sb.AppendLine("Drag state="+drag.State+" starts="+drag.Starts+" ends="+drag.Ends+" moves="+drag.Moves+" failures="+drag.Failures);
+                sb.AppendLine("Drag state="+drag.State+" starts="+drag.Starts+" ends="+drag.Ends+" moves="+drag.Moves+" failures="+drag.Failures+" recoverable cancellations="+drag.RecoveredGestures);
                 sb.AppendLine("Settings: speed="+gain.Value+"% release="+delay.Value+"ms threshold="+threshold.Value+"; hotkey="+hotkeyRegistered);
-                sb.AppendLine("Motion: "+drag.Mode+" absolute-pixel="+output.PixelMode+" uncoalesced="+output.NoCoalesce+" lightweight="+quiet.Checked);
+                sb.AppendLine("Motion: "+drag.Mode+" absolute-pixel="+output.PixelMode+" uncoalesced="+output.NoCoalesce+" lightweight="+quiet.Checked+" soft-start="+drag.SoftStart);
+                sb.AppendLine("Process CPU (intervals with injected moves, normalized over logical CPUs): "+CpuSummary);
                 sb.AppendLine(String.Format("Last enable session timing: arrival samples={0} average={1:F2}ms max={2:F2}ms burst(<=1ms)={3} gaps(>25ms)={4}",drag.TimingSamples,drag.AvgArrival,drag.MaxArrival,drag.BurstFrames,drag.LongGaps));
                 sb.AppendLine(String.Format("Scan timing: samples={0} avg={1:F2}ms (valid 1..30ms)",drag.ScanSamples,drag.AvgScan));
                 sb.AppendLine("While lightweight mode is enabled: raw/frame diagnostic history sampled 1/8 and 1/4; motion processing still uses every complete frame.");
+                sb.AppendLine("X-axis correction: active in last session="+drag.XCorrectionEnabled+" | corrected frames="+drag.XCorrection.CorrectedFrames+" | bursts="+drag.XCorrection.Bursts);
+                sb.AppendLine("X-axis profile: selected device supported="+(Selected!=null&&Selected.SupportsXCorrection)+" (04F3:31C0 v2, 14-byte reports, scale=1; non-Legacy only)");
+                sb.AppendLine("Onset trace: "+(drag.Trace.Enabled?"enabled in last session":"disabled in last session")+" | captures="+drag.Trace.Count);
+                sb.AppendLine("Trace t=0 is successful DOWN; raw_scaled = per-frame normalized touch delta before threshold, corrected = normalized displacement after X correction, xfix = applied/pass, filter_in = scaled displacement after gain/optional Soft Start, out = filtered pixel delta.");
+                sb.AppendLine("Cursor before/after are physical screen coordinate snapshots; target is the last scheduled absolute position. SendInput may be queued; after is not an acknowledgement.");
+                sb.AppendLine("Limits: last 12 gestures, 200 ms before and 250 ms after DOWN, max 256 rows each; complete selected-pad frames only. No background file logging.");
+                foreach(string line in drag.Trace.Lines()) sb.AppendLine(line);
                 sb.AppendLine("Recent gesture transitions:");
                 foreach(string line in dragEvents) sb.AppendLine(line);
                 foreach(var p in pads.Values) {
