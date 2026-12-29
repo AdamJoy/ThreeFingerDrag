@@ -12,8 +12,8 @@ if not exist "%CSC%" (
 if not exist "dist" mkdir "dist"
 if not exist "dist" goto :failed
 set "BUILDFILE=dist\ThreeFingerDrag-build-%RANDOM%-%RANDOM%.exe"
-echo Building ThreeFinger Drag v0.4.3 ...
-"%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /main:TouchpadMonitor.Program /out:"%BUILDFILE%" /win32icon:"ThreeFingerDrag.ico" /win32manifest:"app.manifest" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Xml.dll "TouchpadMonitor.cs" "DragController.cs" "AppSettings.cs" "AssemblyInfo.cs"
+echo Building ThreeFinger Drag v0.4.4 ...
+"%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /main:TouchpadMonitor.Program /out:"%BUILDFILE%" /win32icon:"ThreeFingerDrag.ico" /win32manifest:"app.manifest" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Xml.dll "TouchpadMonitor.cs" "DragController.cs" "AppSettings.cs" "ResumePolicy.cs" "AssemblyInfo.cs"
 if errorlevel 1 goto :failed
 echo Running gesture and settings self-tests ...
 start "" /wait "%CD%\%BUILDFILE%" --self-test

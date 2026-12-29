@@ -1,4 +1,47 @@
-﻿ThreeFinger Drag v0.4.3 — X 軸位移異常校正版
+﻿ThreeFinger Drag v0.4.4 — 睡眠／解鎖後自動恢復
+===================================================
+
+由 v0.4.3 升級，本版僅調整應用程式生命週期與安全恢復狀態，
+保留 Smooth、Soft Start、X 軸校正、速度、門檻及其他拖曳運算。
+
+新增 Auto-resume after sleep/unlock（預設勾選，自動保存）：
+- 僅在睡眠／休眠／鎖定前拖曳已啟用時，記住恢復需求並釋放按鍵。
+- 睡眠與鎖定／連線等狀態獨立追蹤；所有阻擋解除後，等待約 0.9 秒。
+- 確認一般桌面、工作階段通知、緊急停止快捷鍵、Raw Input
+  登記及原觸控板介面正常後，重新啟用（最長檢查 30 秒）。
+- 恢復後須收到一筆新的全部手指離開的完整 HID frame 才能拖曳。
+  若初次拖曳沒有反應，抬起所有手指再試一次即可，不必操作系統匣。
+- 手動停用、STOP、Ctrl+Alt+F10、關閉恢復選項、登出、退出、
+  釋放失敗、異常輸入或逾時皆不會自行重新啟用。
+- 在等待期間，系統匣選項可使用 Cancel auto-resume 取消。
+- 不會以管理員權限自行提升或改寫 Windows 自動啟動機制。
+
+升級及測試：
+1. 完全結束舊版（系統匣右鍵 Exit ThreeFinger Drag）。
+2. 解壓新版到另一個資料夾；雙擊 Build-EXE.cmd，
+   編譯及內建自我測試成功後產生 dist\ThreeFingerDrag.exe。
+3. 先備份舊 EXE，再複製至原先固定的完整路徑，
+   如 C:\工具\ThreeFingerDrag_v0.4\ThreeFingerDrag.exe。
+   保留原有個人設定；同一路徑通常不需重新設定 Run at sign-in。
+   若顯示 old path，取消勾選後重新勾選即可。
+4. 啟動 v0.4.4，確認 Auto-resume after sleep/unlock 已勾選，
+   並啟用 Enable drag；先測快速左右拖曳以確認 v0.4.3 手感。
+5. 使用 Win+L 鎖定後登入，等約 1~2 秒，確認拖曳恢復。
+   若仍在等待抬起手指，可全部抬起再試。
+6. 測睡眠、休眠後喚醒（含需要解鎖的狀況）。
+7. 先手動停用，重做上述測試，應維持停用。
+8. 測試關閉 Auto-resume 選項、緊急停止快捷鍵與系統匣取消。
+   若異常，按 Save report... 並提供 ThreeFingerDrag-v044-report.txt；
+   報告記錄恢復次數、前置狀態、事件與錯誤。
+
+限制：如果 Windows 未送出預期通知、裝置介面無法確認、
+釋放失敗或程式被強制終止，會保持停用而非冒險模擬滑鼠。
+本版仍是 Windows 原始碼＋建置工具，尚未在實體 Windows 編譯
+或測試睡眠喚醒；須由你的筆電實測。
+
+以下保留 v0.4.3 的 X 軸位移校正及原有功能說明：
+
+ThreeFinger Drag v0.4.3 — X 軸位移異常校正版
 ================================================
 
 本版以 v0.4.2 診斷版（已修正 CS0136 編譯命名衝突）為基礎。
@@ -25,7 +68,7 @@ X-axis correction（預設勾選）：
 
 升級及 A/B 測試：
 1. 完全退出舊版；另解壓縮新版 ZIP，雙擊 Build-EXE.cmd。
-2. 成功後啟動 dist\ThreeFingerDrag.exe，視窗標題為 v0.4.3。
+2. 成功後啟動 dist\ThreeFingerDrag.exe，視窗標題為 v0.4.4。
    保留既有 Speed、Threshold、Release、Smooth、Soft Start 等個人設定。
 3. 尚未 Enable drag 時，於底部 Save report... / Show diagnostics
    旁確認 X-axis correction 勾選。若觸控板符合上方條件即允許調整。
@@ -48,7 +91,7 @@ X-axis correction（預設勾選）：
 目前環境沒有 Windows C# 編譯器，已檢查來源、封裝及等效規則，
 Windows 編譯、自我測試及觸控板手感仍需實際驗證。
 
-以下保留 v0.4.1 原有設定與功能的說明（適用 v0.4.3）：
+以下保留 v0.4.1 原有設定與功能的說明（適用 v0.4.4）：
 
 依你的實測手感排序 Smooth > Direct > Balanced，本版採用
 Smooth 為首次啟動與 Restore defaults 的預設模式。
@@ -138,7 +181,7 @@ Run at sign-in：勾選並確認，在你登入 Windows 時自動啟動至系統
 Start enabled：勾選並確認後，下次啟動會直接啟用拖曳，不再每次詢問；
   請先確定三指原生手勢已設為無，且你確實需要此行為。
   若觸控板/緊急快捷鍵未準備好，會保持停用，要手動啟用。
-  Windows 鎖定、顯示配置變動、無法釋放按鍵等安全停止後不會自動重啟拖曳。
+  獨立顯示配置變動、無法釋放按鍵等安全停止後不會自動重啟拖曳；睡眠與鎖定依新版 Auto-resume 規則恢復。
 正常關閉不會新增或更改登入的啟動設定。
 想取消自動啟動：取消 Run at sign-in，或者雙擊 Remove-Startup.cmd
 並按 Y，只移除 ThreeFingerDrag 的啟動登錄值。
@@ -147,7 +190,7 @@ Start enabled：勾選並確認後，下次啟動會直接啟用拖曳，不再�
 --------
 %LOCALAPPDATA%\ThreeFingerDrag\settings.xml
 儲存模式、速度、釋放延遲、門檻、診斷選項、關閉至系統匣、
-Start enabled、Soft Start、X-axis correction。開機登入選項以實際登錄值為準。
+Start enabled、Soft Start、X-axis correction、Auto-resume。開機登入選項以實際登錄值為準。
 設定檔只存在本機，程式不連網、不自動上傳診斷資料。
 若設定損毀，會回到安全預設（Smooth、拖曳預設停用）。
 

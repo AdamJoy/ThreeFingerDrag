@@ -313,9 +313,9 @@ namespace TouchpadMonitor {
         private void ClearMotion() {
             previous.Clear(); readyX=readyY=0; filter.Reset(); startRamp.Reset(); XCorrection.ResetState(); onsetAt=-1;
         }
-        internal bool Enable(long now) {
+        internal bool Enable(long now,bool requireLift=false) {
             if(owned) return false;
-            Enabled=true; Trace.Reset(); XCorrection.ResetSession(); lastFrame=now; previousArrival=-1; lastScan=null; TimingSamples=BurstFrames=LongGaps=ScanSamples=0; ArrivalTotal=ScanTotal=MaxArrival=0; ClearMotion(); Change(DragState.Idle,"Ready for three fingers."); return true;
+            Enabled=true; Trace.Reset(); XCorrection.ResetSession(); lastFrame=now; previousArrival=-1; lastScan=null; TimingSamples=BurstFrames=LongGaps=ScanSamples=0; ArrivalTotal=ScanTotal=MaxArrival=0; ClearMotion(); Change(requireLift?DragState.WaitForLift:DragState.Idle,requireLift?"Auto-resumed; lift all fingers once.":"Ready for three fingers."); return true;
         }
         internal void Disable(string why,long now) {
             Enabled=false; ClearMotion(); Release(now); Change(DragState.Disabled,owned?why+"; release retry pending":why);
@@ -610,6 +610,18 @@ namespace TouchpadMonitor {
             fixDrag.Frame(Contacts(3,264),1,28,380);
             Check(fixMouse.LastDX==16,"xfix raw baseline preserved");
             fixDrag.Disable("test",29);
+            var resumeMouse=new FakeMouse();
+            var resumeDrag=new DragController(resumeMouse,delegate(string msg){});
+            resumeDrag.Enable(0,true);
+            resumeDrag.Frame(Contacts(3,100),1,7,100);
+            resumeDrag.Frame(Contacts(3,250),1,14,170);
+            Check(resumeMouse.Downs==0&&resumeDrag.State==DragState.WaitForLift,"auto-resume held fingers cannot drag");
+            resumeDrag.Frame(Contacts(0,0),1,21,240);
+            resumeDrag.Frame(Contacts(3,100),1,28,310);
+            resumeDrag.Frame(Contacts(3,150),1,35,380);
+            Check(resumeMouse.Downs==1&&resumeDrag.ButtonOwned,"auto-resume fresh gesture");
+            resumeDrag.Disable("test",36);
+            Check(!resumeMouse.Held,"auto-resume releases");
             return "Gesture and motion self-tests passed (fake mouse, no real input injected).";
         }
     }

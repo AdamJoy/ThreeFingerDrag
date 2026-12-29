@@ -26,9 +26,9 @@ namespace TouchpadMonitor {
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
             try {
                 if(args.Any(x=>x=="--self-test")) {
-                    DragSelfTest.Run(); SettingsStore.SelfTest(); return 0;
+                    DragSelfTest.Run(); ResumePolicy.SelfTest(); SettingsStore.SelfTest(); return 0;
                 }
-                DragSelfTest.Run();
+                DragSelfTest.Run(); ResumePolicy.SelfTest();
                 using(var mutex=new System.Threading.Mutex(false,@"Local\ThreeFingerDrag-v02")) {
                     bool acquired=false;
                     try {
@@ -145,6 +145,34 @@ namespace TouchpadMonitor {
         [DllImport("user32.dll",SetLastError=true)]
         [return:MarshalAs(UnmanagedType.Bool)]
         internal static extern bool PostMessage(IntPtr hwnd,uint message,IntPtr wParam,IntPtr lParam);
+        [DllImport("user32.dll",SetLastError=true)]
+        private static extern IntPtr OpenInputDesktop(uint flags,[MarshalAs(UnmanagedType.Bool)] bool inherit,uint access);
+        [DllImport("user32.dll",SetLastError=true)]
+        [return:MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseDesktop(IntPtr desktop);
+        [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+        [return:MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetUserObjectInformationW(IntPtr obj,int index,StringBuilder info,uint bytes,out uint needed);
+        internal static bool IsNormalDesktop() {
+            IntPtr desktop=OpenInputDesktop(0,false,0x0001);
+            if(desktop==IntPtr.Zero) return false;
+            try {
+                var name=new StringBuilder(256); uint needed;
+                return GetUserObjectInformationW(desktop,2,name,(uint)(name.Capacity*2),out needed)
+                    && String.Equals(name.ToString(),"Default",StringComparison.OrdinalIgnoreCase);
+            } finally { CloseDesktop(desktop); }
+        }
+        internal static string DevicePath(IntPtr device) {
+            uint chars=0;
+            if(GetInfoPtr(device,0x20000007,IntPtr.Zero,ref chars)==Error||chars==0||chars>32768) return "";
+            IntPtr buffer=Marshal.AllocHGlobal(checked((int)(chars+1)*2));
+            try {
+                Marshal.WriteInt16(buffer,(int)chars*2,0);
+                uint length=chars;
+                if(GetInfoPtr(device,0x20000007,buffer,ref length)==Error||length>chars) return "";
+                return (Marshal.PtrToStringUni(buffer,(int)length)??"").TrimEnd('\0');
+            } finally { Marshal.FreeHGlobal(buffer); }
+        }
         internal static string ErrorText() { return new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message; }
     }
 
@@ -156,6 +184,7 @@ namespace TouchpadMonitor {
 
     internal sealed class Pad : IDisposable {
         internal readonly IntPtr Handle;
+        internal readonly string DevicePath;
         private readonly bool correctionDevice;
         internal bool SupportsXCorrection { get { return correctionDevice && Cap.InputLength==14 && Math.Abs(CoordinateScale-1.0)<0.000001 && ParseError==""; } }
         internal readonly string Name;
@@ -181,6 +210,7 @@ namespace TouchpadMonitor {
 
         internal Pad(IntPtr handle, Native.DeviceInfo info) {
             Handle = handle;
+            DevicePath=Native.DevicePath(handle);
             correctionDevice=info.Vendor==0x04F3 && info.Product==0x31C0 && info.Version==2;
             Name = String.Format("Touchpad {0:X4}:{1:X4} / v{2} / #{3:X}", info.Vendor, info.Product, info.Version, handle.ToInt64());
             try {
@@ -293,6 +323,11 @@ namespace TouchpadMonitor {
             if(!HasParsedFrame || Latest.Any(c=>!c.Tip.HasValue)) return null;
             return Latest.Where(c=>c.Tip==true).Select(c=>c.Id).Distinct().Count();
         }
+        internal void ResetFrameAssembly() {
+            expected=0; pending.Clear(); pendingScan=null;
+            LastCount=LastScan=null; Latest.Clear(); HasParsedFrame=Complete=false; PhysicalClick=null;
+            State="Waiting for a fresh frame";
+        }
         internal void Reset() {
             Reports=Frames=Incomplete=0; Peak=0; expected=0; pending.Clear(); pendingScan=null;
             LastCount=LastScan=null; LastHex=""; LastReport=DateTime.MinValue;
@@ -316,6 +351,10 @@ namespace TouchpadMonitor {
         private Icon ownedIcon;
         private readonly CheckBox startup=new CheckBox{Text="Run at sign-in",AutoSize=true};
         private readonly CheckBox autoEnable=new CheckBox{Text="Start enabled",AutoSize=true};
+        private readonly CheckBox autoResume=new CheckBox{Text="Auto-resume after sleep/unlock",Checked=true,AutoSize=true,Padding=new Padding(0,4,0,0)};
+        private readonly ResumePolicy resume=new ResumePolicy();
+        private string resumeDevicePath="";
+        private int resumeSuccesses;
         private readonly CheckBox closeToTray=new CheckBox{Text="Close/minimize to tray",Checked=true,AutoSize=true};
         private readonly Label settingsStatus=new Label{AutoSize=true,ForeColor=Color.FromArgb(85,95,105),Padding=new Padding(0,6,0,0)};
         private bool loadingSettings,updatingStartup,exiting,constructed,initialTray;
@@ -337,7 +376,7 @@ namespace TouchpadMonitor {
             if(visible) { displayedPad=null; displayedReports=-1; RefreshView(); }
         }
         private string savedMessage="";
-        private bool CanEnable { get { return registered && hotkeyRegistered && !drag.ButtonOwned && Selected!=null && Selected.CoordinateScale>0 && Selected.ParseError==""; } }
+        private bool CanEnable { get { return !resume.Blocked && registered && hotkeyRegistered && !drag.ButtonOwned && Selected!=null && Selected.CoordinateScale>0 && Selected.ParseError==""; } }
 
         private void LoadSettings() {
             loadingSettings=true;
@@ -346,7 +385,7 @@ namespace TouchpadMonitor {
             MotionMode chosen;
             if(!Enum.TryParse<MotionMode>(a.Mode,out chosen)) chosen=MotionMode.Smooth;
             mode.SelectedIndex=(int)chosen; gain.Value=a.Speed; delay.Value=a.Release; threshold.Value=a.Threshold;
-            quiet.Checked=a.Lightweight; noCoalesce.Checked=a.Uncoalesced; softStart.Checked=a.SoftStart; xCorrection.Checked=a.XCorrection; closeToTray.Checked=a.CloseToTray; autoEnable.Checked=a.AutoEnable;
+            quiet.Checked=a.Lightweight; noCoalesce.Checked=a.Uncoalesced; softStart.Checked=a.SoftStart; xCorrection.Checked=a.XCorrection; closeToTray.Checked=a.CloseToTray; autoEnable.Checked=a.AutoEnable; autoResume.Checked=a.AutoResume;
             savedMessage=warning==""?"Settings loaded.":warning;
             loadingSettings=false;
             ReadStartup();
@@ -355,7 +394,7 @@ namespace TouchpadMonitor {
             if(loadingSettings) return;
             try {
                 AppSettings a=new AppSettings{Mode=ChosenMode.ToString(),Speed=(int)gain.Value,Release=(int)delay.Value,Threshold=(int)threshold.Value,
-                    Lightweight=quiet.Checked,Uncoalesced=noCoalesce.Checked,SoftStart=softStart.Checked,XCorrection=xCorrection.Checked,CloseToTray=closeToTray.Checked,AutoEnable=autoEnable.Checked};
+                    Lightweight=quiet.Checked,Uncoalesced=noCoalesce.Checked,SoftStart=softStart.Checked,XCorrection=xCorrection.Checked,CloseToTray=closeToTray.Checked,AutoEnable=autoEnable.Checked,AutoResume=autoResume.Checked};
                 SettingsStore.Save(SettingsStore.FilePath,a);
                 savedMessage="Settings saved locally.";
             } catch(Exception ex) { savedMessage="Save failed: "+ex.Message; AddDragEvent(savedMessage); }
@@ -389,7 +428,7 @@ namespace TouchpadMonitor {
             StopDrag("Restore defaults.");
             loadingSettings=true;
             mode.SelectedIndex=(int)MotionMode.Smooth; gain.Value=55; delay.Value=110; threshold.Value=18;
-            noCoalesce.Checked=false; softStart.Checked=xCorrection.Checked=quiet.Checked=closeToTray.Checked=true; autoEnable.Checked=false;
+            noCoalesce.Checked=false; softStart.Checked=xCorrection.Checked=quiet.Checked=closeToTray.Checked=true; autoEnable.Checked=false; autoResume.Checked=true;
             loadingSettings=false; PersistSettings(); SyncDragControls();
         }
         private void CreateTray() {
@@ -401,7 +440,7 @@ namespace TouchpadMonitor {
             trayMenu.Items.Add("Open settings",null,delegate { ShowSettings(); });
             toggleItem=new ToolStripMenuItem("Enable drag");
             toggleItem.Click+=delegate {
-                if(drag.Enabled) StopDrag("Disabled from system tray.");
+                if(drag.Enabled||resume.Pending) StopDrag("Disabled from system tray.");
                 else { ShowSettings(); RequestEnable(true); }
             };
             trayMenu.Items.Add(toggleItem);
@@ -444,8 +483,9 @@ namespace TouchpadMonitor {
         internal void EmergencyCleanup() {
             if(drag!=null && drag.ButtonOwned) drag.Disable("Process exit",Now);
         }
-        private void RequestEnable(bool prompt) {
+        private void RequestEnable(bool prompt,bool recovered=false) {
             if(drag.Enabled) return;
+            if(!recovered) CancelResume("Manual enable requested.");
             if(!CanEnable) {
                 StopDrag("Device or emergency hotkey unavailable.");
                 if(!Visible) tray.ShowBalloonTip(3500,"ThreeFinger Drag","Cannot enable yet. Open settings to check the touchpad.",ToolTipIcon.Warning);
@@ -462,7 +502,7 @@ namespace TouchpadMonitor {
             drag.Mode=ChosenMode; drag.SoftStart=softStart.Checked;
             drag.XCorrectionEnabled=xCorrection.Checked&&Selected!=null&&Selected.SupportsXCorrection&&drag.Mode!=MotionMode.Legacy; output.PixelMode=drag.Mode!=MotionMode.Legacy; output.NoCoalesce=drag.Mode!=MotionMode.Legacy&&noCoalesce.Checked;
             AddDragEvent("Mode="+drag.Mode+" gain="+drag.Gain+" soft-start="+drag.SoftStart+" x-correction="+drag.XCorrectionEnabled+" no-coalesce="+output.NoCoalesce+" lightweight="+quiet.Checked);
-            drag.Trace.Enabled=traceStart.Checked; drag.Enable(Now); ResetCpuMeasurement(); SyncDragControls();
+            drag.Trace.Enabled=traceStart.Checked; drag.Enable(Now,recovered); ResetCpuMeasurement(); SyncDragControls();
         }
         private readonly WindowsMouse output=new WindowsMouse();
         private readonly ComboBox mode=new ComboBox { DropDownStyle=ComboBoxStyle.DropDownList,Width=165 };
@@ -515,8 +555,58 @@ namespace TouchpadMonitor {
             dragEvents.Enqueue(DateTime.Now.ToString("HH:mm:ss.fff")+" "+line);
             while(dragEvents.Count>300) dragEvents.Dequeue();
         }
+        private void CancelResume(string reason) {
+            if(resume.Pending) AddDragEvent("Auto-resume canceled: "+reason);
+            resume.Cancel(); resumeDevicePath="";
+        }
+        private void PauseForSystem(ResumeBlock block,string reason) {
+            if(drag==null) return;
+            bool wasEnabled=drag.Enabled;
+            if(wasEnabled) resumeDevicePath=Selected==null?"":Selected.DevicePath;
+            resume.Pause(block,wasEnabled,autoResume.Checked&&!exiting);
+            if(enablePrompt) promptCanceled=true;
+            drag.Disable(reason,Now);
+            if(drag.ButtonOwned||String.IsNullOrEmpty(resumeDevicePath)) CancelResume("Release or device identity unavailable.");
+            if(resume.Pending) AddDragEvent("Auto-resume waiting: "+block);
+            SyncDragControls();
+        }
+        private void WakeFromSystem(ResumeBlock block,string reason) {
+            resume.Wake(block,Now);
+            if(resume.Pending) AddDragEvent("Auto-resume event: "+reason);
+            SyncDragControls();
+        }
+        private void PollAutoResume(long now) {
+            if(!constructed||exiting||!resume.Pending||resume.Blocked) return;
+            if(!autoResume.Checked||drag.ButtonOwned) { StopDrag("Auto-resume canceled for safety."); return; }
+            if(resume.Expired(now)) { StopDrag("Auto-resume timed out; enable manually."); return; }
+            if(!resume.Due(now)) return;
+            resume.Retry(now);
+            if(!Native.IsNormalDesktop()) return;
+            if(!sessionRegistered) sessionRegistered=Native.WTSRegisterSessionNotification(Handle,0);
+            if(!sessionRegistered) return;
+            if(!hotkeyRegistered) hotkeyRegistered=Native.RegisterHotKey(Handle,0x5446,0x0002|0x0001|0x4000,0x79);
+            Register();
+            if(!registered||!hotkeyRegistered||!Scan()) return;
+            // Reconnection may create a new handle. Never silently switch pads.
+            var matches=pads.Values.Where(p=>String.Equals(p.DevicePath,resumeDevicePath,StringComparison.OrdinalIgnoreCase)
+                &&String.Equals(Native.DevicePath(p.Handle),resumeDevicePath,StringComparison.OrdinalIgnoreCase)).ToList();
+            if(matches.Count!=1||matches[0].ParseError!=""||matches[0].CoordinateScale<=0) return;
+            for(int i=0;i<selector.Items.Count;i++) {
+                if(((PadItem)selector.Items[i]).Pad==matches[0]) { selector.SelectedIndex=i; break; }
+            }
+            if(!CanEnable||!resume.Pending||!Native.IsNormalDesktop()) return;
+            matches[0].ResetFrameAssembly();
+            resume.Cancel(); resumeDevicePath="";
+            RequestEnable(false,true);
+            if(drag.Enabled) {
+                resumeSuccesses++;
+                AddDragEvent("Auto-resume restored; waiting for a fresh all-up HID frame.");
+            }
+            SyncDragControls();
+        }
         private void StopDrag(string reason) {
             if(drag==null) return;
+            CancelResume(reason);
             if(enablePrompt) promptCanceled=true;
             drag.Disable(reason,Now);
             SyncDragControls();
@@ -529,13 +619,13 @@ namespace TouchpadMonitor {
             gain.Enabled=delay.Enabled=threshold.Enabled=mode.Enabled=quiet.Enabled=noCoalesce.Enabled=softStart.Enabled=traceStart.Enabled=!drag.Enabled && !drag.ButtonOwned;
             xCorrection.Enabled=!drag.Enabled&&!drag.ButtonOwned&&Selected!=null&&Selected.SupportsXCorrection&&ChosenMode!=MotionMode.Legacy;
             if(toggleItem!=null) {
-                toggleItem.Text=drag.Enabled?"Disable drag":"Enable drag";
-                toggleItem.Checked=drag.Enabled; toggleItem.Enabled=drag.Enabled||CanEnable;
-                string text=drag.Enabled?"ThreeFinger Drag - "+drag.Mode+" (on)":"ThreeFinger Drag - Disabled";
+                toggleItem.Text=resume.Pending?"Cancel auto-resume":drag.Enabled?"Disable drag":"Enable drag";
+                toggleItem.Checked=drag.Enabled; toggleItem.Enabled=resume.Pending||drag.Enabled||CanEnable;
+                string text=resume.Pending?"ThreeFinger Drag - Auto-resume pending":drag.Enabled?"ThreeFinger Drag - "+drag.Mode+" (on)":"ThreeFinger Drag - Disabled";
                 if(tray.Text!=text) tray.Text=text;
             }
             dragStatus.ForeColor=drag.Enabled?Color.FromArgb(0,105,78):Color.FromArgb(115,61,25);
-            dragStatus.Text=drag.State+" | "+drag.Note+"\r\nMouse down: "+drag.Starts+"   up: "+drag.Ends+"   move: "+drag.Moves+"   errors: "+drag.Failures+"   X-fix: "+drag.XCorrection.CorrectedFrames+
+            dragStatus.Text=(resume.Pending?"Auto-resume pending | "+(resume.Blocked?"Waiting for wake/unlock":"Checking touchpad") : drag.State+" | "+drag.Note)+"\r\nMouse down: "+drag.Starts+"   up: "+drag.Ends+"   move: "+drag.Moves+"   errors: "+drag.Failures+"   X-fix: "+drag.XCorrection.CorrectedFrames+
                 (drag.ButtonOwned?"   BUTTON HELD":"")+"   Emergency: Ctrl+Alt+F10"+(hotkeyRegistered?"":" (unavailable)");
         }
         private readonly Queue<string> samples=new Queue<string>();
@@ -553,7 +643,7 @@ namespace TouchpadMonitor {
         internal MonitorForm(bool startInTray) {
             initialTray=startInTray;
             drag=new DragController(output,AddDragEvent);
-            Text="ThreeFinger Drag | v0.4.3"+(Program.IsElevated?" (Administrator)":" (Standard)");
+            Text="ThreeFinger Drag | v0.4.4"+(Program.IsElevated?" (Administrator)":" (Standard)");
             ClientSize=new Size(950,440); MinimumSize=new Size(850,475);
             Font=new Font("Segoe UI",10); BackColor=Color.White;
             var root=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=12, Padding=new Padding(18) };
@@ -606,7 +696,9 @@ namespace TouchpadMonitor {
             desktopOptions.Controls.Add(startup); desktopOptions.Controls.Add(autoEnable); desktopOptions.Controls.Add(closeToTray);
             desktopOptions.Controls.Add(MakeButton("Restore defaults",delegate { RestoreDefaults(); }));
             root.Controls.Add(desktopOptions,0,6);
-            root.Controls.Add(settingsStatus,0,7);
+            var resumeOptions=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,Margin=new Padding(0)};
+            resumeOptions.Controls.Add(autoResume); resumeOptions.Controls.Add(settingsStatus);
+            root.Controls.Add(resumeOptions,0,7);
             root.Controls.Add(dragStatus,0,8);
             root.Controls.Add(table,0,9);
             raw.Dock=DockStyle.Fill; raw.Multiline=true; raw.ReadOnly=true; raw.ScrollBars=ScrollBars.Vertical; raw.Font=new Font("Consolas",9);
@@ -618,7 +710,8 @@ namespace TouchpadMonitor {
             ToggleDiagnostics(false);
             LoadSettings();
             CreateTray();
-            selector.SelectedIndexChanged+=delegate { StopDrag("Touchpad selection changed."); RefreshView(); };
+            selector.SelectedIndexChanged+=delegate { if(!resume.Pending) StopDrag("Touchpad selection changed."); RefreshView(); };
+            selector.SelectionChangeCommitted+=delegate { StopDrag("Touchpad selection changed manually."); };
             enable.CheckedChanged+=delegate {
                 if(updatingEnable) return;
                 if(!enable.Checked) StopDrag("Disabled manually.");
@@ -641,11 +734,17 @@ namespace TouchpadMonitor {
                 }
                 PersistSettings();
             };
+            autoResume.CheckedChanged+=delegate {
+                if(!autoResume.Checked) CancelResume("Auto-resume option off.");
+                PersistSettings(); SyncDragControls();
+            };
             startup.CheckedChanged+=delegate { StartupChanged(); };
             Resize+=delegate { if(constructed && WindowState==FormWindowState.Minimized && closeToTray.Checked) HideToTray(); };
             timer.Interval=25; timer.Tick+=delegate {
                 drag.Tick(Now);
                 long now=Now;
+                try { PollAutoResume(now); }
+                catch(Exception ex) { lastError="Auto-resume: "+ex.Message; StopDrag("Auto-resume failed; enable manually."); }
                 SampleCpu(now);
                 bool foreground=Visible && Form.ActiveForm==this && WindowState!=FormWindowState.Minimized;
                 int refreshInterval=drag.Enabled&&quiet.Checked?(foreground?200:1000):100;
@@ -663,6 +762,7 @@ namespace TouchpadMonitor {
                 hotkeyRegistered=Native.RegisterHotKey(Handle,0x5446,0x0002|0x0001|0x4000,0x79); // Ctrl+Alt+F10
                 if(!hotkeyRegistered) AddDragEvent("Emergency hotkey registration failed: "+Native.ErrorText());
                 sessionRegistered=Native.WTSRegisterSessionNotification(Handle,0);
+                if(!sessionRegistered) AddDragEvent("Session notification registration failed: "+Native.ErrorText());
                 Register(); Scan(); SyncDragControls();
                 constructed=true;
                 if(autoEnable.Checked) RequestEnable(false);
@@ -692,22 +792,22 @@ namespace TouchpadMonitor {
             p=new Pad(h,info); pads.Add(h,p); selector.Items.Add(new PadItem{Pad=p}); if(selector.SelectedIndex<0) selector.SelectedIndex=0;
             return p;
         }
-        private void Scan() {
+        private bool Scan() {
             uint n=0, stride=(uint)Marshal.SizeOf(typeof(Native.RawDevice));
-            if(Native.GetRawInputDeviceList(null,ref n,stride)==Native.Error) { lastError="Device enumeration: "+Native.ErrorText(); RefreshView(); return; }
-            if(n>10000) { lastError="Unexpected device count"; return; }
-            if(n==0) { foreach(var h in pads.Keys.ToList()) RemovePad(h); RefreshView(); return; }
+            if(Native.GetRawInputDeviceList(null,ref n,stride)==Native.Error) { lastError="Device enumeration: "+Native.ErrorText(); RefreshView(); return false; }
+            if(n>10000) { lastError="Unexpected device count"; return false; }
+            if(n==0) { foreach(var h in pads.Keys.ToList()) RemovePad(h); RefreshView(); return true; }
             var list=new Native.RawDevice[n];
             uint got=Native.GetRawInputDeviceList(list,ref n,stride);
-            if(got==Native.Error) { lastError="Device enumeration: "+Native.ErrorText(); RefreshView(); return; }
+            if(got==Native.Error) { lastError="Device enumeration: "+Native.ErrorText(); RefreshView(); return false; }
             var present=new HashSet<IntPtr>();
             for(int i=0;i<(int)got;i++) if(list[i].Type==2) { var p=EnsurePad(list[i].Handle); if(p!=null) present.Add(p.Handle); }
             foreach(var h in pads.Keys.Where(h=>!present.Contains(h)).ToList()) RemovePad(h);
-            RefreshView();
+            RefreshView(); return true;
         }
         private void RemovePad(IntPtr h) {
             Pad p; if(!pads.TryGetValue(h,out p)) return;
-            if(p==Selected) StopDrag("Touchpad disconnected.");
+            if(p==Selected&&!resume.Pending) StopDrag("Touchpad disconnected.");
             for(int i=selector.Items.Count-1;i>=0;i--) if(((PadItem)selector.Items[i]).Pad==p) selector.Items.RemoveAt(i);
             p.Dispose(); pads.Remove(h);
             if(selector.Items.Count>0 && selector.SelectedIndex<0) selector.SelectedIndex=0;
@@ -716,14 +816,30 @@ namespace TouchpadMonitor {
             try {
                 if(Program.ShowMessage!=0 && (uint)m.Msg==Program.ShowMessage && constructed) ShowSettings();
                 else if(m.Msg==0x0312 && m.WParam.ToInt64()==0x5446) StopDrag("Emergency hotkey activated.");
-                else if(m.Msg==0x02B1 && (m.WParam.ToInt64()==7 || m.WParam.ToInt64()==6 || m.WParam.ToInt64()==2 || m.WParam.ToInt64()==4)) StopDrag("Windows session changed.");
-                else if(m.Msg==0x007E) StopDrag("Display configuration changed.");
-                else if(m.Msg==0x0218 && m.WParam.ToInt64()==4) StopDrag("Windows suspended.");
+                else if(m.Msg==0x02B1) {
+                    long code=m.WParam.ToInt64();
+                    if(code==7) PauseForSystem(ResumeBlock.Locked,"Windows session locked.");
+                    else if(code==8) WakeFromSystem(ResumeBlock.Locked,"Windows session unlocked.");
+                    else if(code==2||code==4) PauseForSystem(ResumeBlock.Disconnected,"Windows session disconnected.");
+                    else if(code==1||code==3) WakeFromSystem(ResumeBlock.Disconnected,"Windows session connected.");
+                    else if(code==6) { StopDrag("Windows logoff."); resume.Pause(ResumeBlock.Disconnected,false,false); SyncDragControls(); }
+                }
+                else if(m.Msg==0x007E) {
+                    if(resume.Pending) resume.Defer(Now);
+                    else StopDrag("Display configuration changed.");
+                }
+                else if(m.Msg==0x0218) {
+                    long code=m.WParam.ToInt64();
+                    if(code==4) PauseForSystem(ResumeBlock.Sleep,"Windows suspended.");
+                    else if(code==18||code==7) WakeFromSystem(ResumeBlock.Sleep,"Windows resumed.");
+                    else if(code==6) { StopDrag("Unexpected critical resume; enable manually."); resume.Wake(ResumeBlock.Sleep,Now); SyncDragControls(); }
+                }
                 else if(m.Msg==0x0011 || m.Msg==0x0016) StopDrag("Windows shutdown.");
                 else if(m.Msg==0x00ff) ReadRaw(m.LParam);
                 else if(m.Msg==0x00fe) {
                     if(m.WParam.ToInt64()==2) RemovePad(m.LParam);
                     else if(m.WParam.ToInt64()==1) EnsurePad(m.LParam);
+                    if(resume.Pending) resume.Defer(Now);
                 }
             } catch(Exception ex) { lastError=ex.GetType().Name+": "+ex.Message; StopDrag("Input processing error: "+ex.Message); }
             base.WndProc(ref m);
@@ -804,11 +920,14 @@ namespace TouchpadMonitor {
             if(raw.Text!=s) raw.Text=s;
         }
         private void SaveReport() {
+            string resumeBeforeSave=resume.Pending+" | blocks="+resume.Blocks+" | state="+drag.State+" | note="+drag.Note;
             StopDrag("Saving diagnostic report.");
-            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v043-report.txt",OverwritePrompt=true}) {
+            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v044-report.txt",OverwritePrompt=true}) {
                 if(dialog.ShowDialog(this)!=DialogResult.OK) return;
                 var sb=new StringBuilder();
-                sb.AppendLine("ThreeFinger Drag 0.4.3 diagnostic | "+DateTime.Now.ToString("s"));
+                sb.AppendLine("ThreeFinger Drag 0.4.4 diagnostic | "+DateTime.Now.ToString("s"));
+                sb.AppendLine("Auto-resume: option="+autoResume.Checked+" | successful restores="+resumeSuccesses+" | session notifications="+sessionRegistered);
+                sb.AppendLine("Before save: resume pending="+resumeBeforeSave);
                 sb.AppendLine("Privilege: "+(Program.IsElevated?"Administrator":"Standard"));
                 sb.AppendLine("Windows: "+Environment.OSVersion+" | 64-bit OS: "+Environment.Is64BitOperatingSystem);
                 sb.AppendLine(registrationMessage+" | Detected pads: "+pads.Count+" | Total: "+total);
