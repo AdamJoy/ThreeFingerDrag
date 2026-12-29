@@ -3,6 +3,6 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyTitle("ThreeFinger Drag")]
 [assembly: AssemblyDescription("Windows three-finger drag utility")]
 [assembly: AssemblyProduct("ThreeFinger Drag")]
-[assembly: AssemblyVersion("0.4.7.0")]
-[assembly: AssemblyFileVersion("0.4.7.0")]
+[assembly: AssemblyVersion("0.4.8.0")]
+[assembly: AssemblyFileVersion("0.4.8.0")]
 [assembly: ComVisible(false)]

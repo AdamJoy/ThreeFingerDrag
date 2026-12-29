@@ -663,7 +663,7 @@ namespace TouchpadMonitor {
         internal MonitorForm(bool startInTray) {
             initialTray=startInTray;
             drag=new DragController(output,AddDragEvent);
-            Text="ThreeFinger Drag | v0.4.7"+(Program.IsElevated?" (Administrator)":" (Standard)");
+            Text="ThreeFinger Drag | v0.4.8"+(Program.IsElevated?" (Administrator)":" (Standard)");
             ClientSize=new Size(950,440); MinimumSize=new Size(850,475);
             Font=new Font("Segoe UI",10); BackColor=Color.White;
             var root=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=12, Padding=new Padding(18) };
@@ -959,10 +959,10 @@ namespace TouchpadMonitor {
             int timerBeforeSave=timer.Interval;
             StopDrag("Saving diagnostic report.");
             string perfBeforeSave=performance.Report(Now,total,drag.Moves,rawCapacity,packetBuffer.Length,timerBeforeSave);
-            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v047-report.txt",OverwritePrompt=true}) {
+            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v048-report.txt",OverwritePrompt=true}) {
                 if(dialog.ShowDialog(this)!=DialogResult.OK) return;
                 var sb=new StringBuilder();
-                sb.AppendLine("ThreeFinger Drag 0.4.7 diagnostic | "+DateTime.Now.ToString("s"));
+                sb.AppendLine("ThreeFinger Drag 0.4.8 diagnostic | "+DateTime.Now.ToString("s"));
                 sb.AppendLine("Auto-resume: option="+autoResume.Checked+" | successful restores="+resumeSuccesses+" | session notifications="+sessionRegistered);
                 sb.AppendLine("Before save: resume pending="+resumeBeforeSave);
                 sb.AppendLine("Privilege: "+(Program.IsElevated?"Administrator":"Standard"));
@@ -977,10 +977,10 @@ namespace TouchpadMonitor {
                 sb.AppendLine(String.Format("Last enable session timing: arrival samples={0} average={1:F2}ms max={2:F2}ms burst(<=1ms)={3} gaps(>25ms)={4}",drag.TimingSamples,drag.AvgArrival,drag.MaxArrival,drag.BurstFrames,drag.LongGaps));
                 sb.AppendLine(String.Format("Scan timing: samples={0} avg={1:F2}ms (valid 1..30ms)",drag.ScanSamples,drag.AvgScan));
                 sb.AppendLine("While lightweight mode is enabled: raw/frame diagnostic history sampled 1/8 and 1/4; motion processing still uses every complete frame.");
-                sb.AppendLine("X-axis correction: active in last session="+drag.XCorrectionEnabled+" | corrected frames="+drag.XCorrection.CorrectedFrames+" | bursts="+drag.XCorrection.Bursts);
+                sb.AppendLine("X-axis correction: active in last session="+drag.XCorrectionEnabled+" | corrected frames="+drag.XCorrection.CorrectedFrames+" | bursts="+drag.XCorrection.Bursts+" | mixed frames="+drag.XCorrection.MixedFrames+" | mixed corrected contacts="+drag.XCorrection.MixedContacts);
                 sb.AppendLine("X-axis profile: selected device supported="+(Selected!=null&&Selected.SupportsXCorrection)+" (04F3:31C0 v2, 14-byte reports, scale=1; non-Legacy only)");
                 sb.AppendLine("Onset/resume trace: "+(drag.Trace.Enabled?"enabled in last session":"disabled in last session")+" | captures="+drag.Trace.Count);
-                sb.AppendLine("Trace t=0 is successful DOWN, RESUME, or delayed RESUME_MOTION; raw_scaled = per-frame normalized touch delta before threshold, corrected = normalized displacement after X correction, xfix = applied/pass/off, filter_in = scaled displacement after gain/optional Soft Start, out = filtered pixel delta.");
+                sb.AppendLine("Trace t=0 is successful DOWN, RESUME, or delayed RESUME_MOTION; raw_scaled = per-frame normalized touch delta before threshold, corrected = normalized displacement after X correction, xfix = applied/pass/off, x_contacts = ID:raw X delta in mask bit order, xfix_mask = 1/2/4 corrected contact bits (7 for full/edge), xfix_kind = mixed/full_or_edge/none, filter_in = scaled displacement after gain/optional Soft Start, out = filtered pixel delta.");
                 sb.AppendLine("Cursor before/after are physical screen coordinate snapshots; target is the last scheduled absolute position. SendInput may be queued; after is not an acknowledgement.");
                 sb.AppendLine("Limits: last 12 combined event captures, 200 ms before and 250 ms after event/first resumed motion, max 256 rows each; complete selected-pad frames only. No background file logging.");
                 foreach(string line in drag.Trace.Lines()) sb.AppendLine(line);

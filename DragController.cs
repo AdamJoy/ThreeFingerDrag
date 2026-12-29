@@ -217,21 +217,51 @@ namespace TouchpadMonitor {
     }
 
     // Experimental narrowly scoped workaround for the 04F3:31C0 v2 trace.
-    // Entry requires three coherent x8-quantized deltas; continuation can include contacts clipped at the device X boundary.
+    // Full burst rule is retained; mixed bursts also allow one or two quantized contacts
+    // when the remaining contact(s) corroborate the corrected velocity.
     // Work on deltas, not absolute coordinates; never replay the removed displacement.
     internal sealed class XAxisCorrection {
         internal const int OnsetMs=250;
         internal int CorrectedFrames { get; private set; }
         internal int Bursts { get; private set; }
+        internal int MixedFrames { get; private set; }
+        internal int MixedContacts { get; private set; }
+        // Bits correspond to x1/x2/x3 in the current frame, not persistent contact IDs.
+        internal int LastMask { get; private set; }
+        internal bool LastMixed { get; private set; }
         private double previousVelocity;
         private int streak,burstFrames;
         private bool blocked;
-        internal void ResetState() { previousVelocity=0; streak=burstFrames=0; blocked=false; }
-        internal void ResetSession() { ResetState(); CorrectedFrames=Bursts=0; }
+        internal void ResetState() { previousVelocity=0; streak=burstFrames=0; blocked=false; LastMask=0; LastMixed=false; }
+        internal void ResetSession() { ResetState(); CorrectedFrames=Bursts=MixedFrames=MixedContacts=0; }
         private static bool Quantized(double value,int direction) {
             return direction*value>=48 && value==Math.Truncate(value) && value%8==0;
         }
+        // Mixed x8: look for a unique subset of quantized deltas that, divided by 8,
+        // agrees with the unscaled peers and recent velocity. No arrays/allocations.
+        // Do not initiate a mixed correction with an edge-clipped or stationary peer.
+        private static int MixedMask(double x1,double x2,double x3,int direction,double dt,double previousVelocity) {
+            int q=(Quantized(x1,direction)?1:0)|(Quantized(x2,direction)?2:0)|(Quantized(x3,direction)?4:0);
+            if(q==0) return 0;
+            int found=0;
+            for(int mask=1;mask<7;mask++) {
+                if((mask&q)!=mask) continue;
+                double a=direction*x1/((mask&1)!=0?8.0:1.0);
+                double b=direction*x2/((mask&2)!=0?8.0:1.0);
+                double c=direction*x3/((mask&4)!=0?8.0:1.0);
+                double lo=Math.Min(a,Math.Min(b,c)), hi=Math.Max(a,Math.Max(b,c));
+                if(lo<6 || hi>lo*1.75) continue;
+                // Unscaled peers must be in the same direction and approximately the
+                // same speed as the normalized candidates; also check scan-time velocity.
+                double relative=(a+b+c)/(3*dt*Math.Abs(previousVelocity));
+                if(relative<0.55 || relative>2.2) continue;
+                if(found!=0) return 0; // ambiguous classification: do not guess
+                found=mask;
+            }
+            return found;
+        }
         internal double Apply(double rawX,double rawY,double dt,double x1,double x2,double x3,bool validTiming,bool edge1=false,bool edge2=false,bool edge3=false) {
+            LastMask=0; LastMixed=false;
             if(!validTiming || dt<4 || dt>12) { ResetState(); return rawX; }
             int direction=Math.Sign(rawX);
             double velocity=rawX/dt;
@@ -248,10 +278,28 @@ namespace TouchpadMonitor {
             bool newBurst=burstFrames==0 && streak>=2 && Math.Abs(previousVelocity)>=0.75 && ratio>=5.5 && ratio<=14;
             bool continuing=burstFrames>0 && burstFrames<12 && ratio>=3 && ratio<=18;
             double result=rawX;
-            if(!blocked && signature && ((newBurst&&strict)||(continuing&&(strict||clipped)))) {
+            int mixed=0;
+            // Evaluate mixed before full: a legitimate unscaled peer may itself be an
+            // integer multiple of eight. Keep the full rule's timing, direction and
+            // burst safety limits, but do not require a fivefold *mean* jump.
+            if(!blocked && !edge1 && !edge2 && !edge3 && direction!=0 &&
+                Math.Abs(rawX)>=24 && Math.Abs(rawX)<=550 && Math.Abs(rawX)>=6*Math.Abs(rawY) &&
+                Math.Sign(previousVelocity)==direction && Math.Abs(previousVelocity)>=0.75 &&
+                ((burstFrames==0 && streak>=2)||(burstFrames>0 && burstFrames<12))) {
+                mixed=MixedMask(x1,x2,x3,direction,dt,previousVelocity);
+            }
+            if(mixed!=0) {
+                if(burstFrames==0) Bursts++;
+                burstFrames++;
+                result=(x1/((mixed&1)!=0?8.0:1.0)+x2/((mixed&2)!=0?8.0:1.0)+x3/((mixed&4)!=0?8.0:1.0))/3.0;
+                LastMask=mixed; LastMixed=true; MixedFrames++;
+                MixedContacts+=((mixed&1)!=0?1:0)+((mixed&2)!=0?1:0)+((mixed&4)!=0?1:0);
+                CorrectedFrames++;
+            } else if(!blocked && signature && ((newBurst&&strict)||(continuing&&(strict||clipped)))) {
                 if(burstFrames==0) Bursts++;
                 burstFrames++;
                 result=rawX/8.0;
+                LastMask=7;
                 CorrectedFrames++;
             } else {
                 if(burstFrames>=12) blocked=true;
@@ -488,7 +536,11 @@ namespace TouchpadMonitor {
                 dx=XCorrection.Apply(dx,dy,dt,x1,x2,x3,validCorrectionTiming,
                     current[active[0].Id].X==edgeX,current[active[1].Id].X==edgeX,current[active[2].Id].X==edgeX);
                 if(XCorrection.Bursts!=priorBursts) log("X-axis correction: x8 burst detected");
-                if(traceRow!=null) traceRow.Motion+=String.Format(CultureInfo.InvariantCulture," corrected={0:F2},{1:F2} xfix={2}",dx,dy,dx!=original?"applied":"pass");
+                if(traceRow!=null) {
+                    traceRow.Motion+=String.Format(CultureInfo.InvariantCulture," corrected={0:F2},{1:F2} xfix={2} x_contacts={3}:{4:F2},{5}:{6:F2},{7}:{8:F2} xfix_mask={9} xfix_kind={10}",
+                        dx,dy,dx!=original?"applied":"pass",active[0].Id,x1,active[1].Id,x2,active[2].Id,x3,
+                        XCorrection.LastMask,XCorrection.LastMixed?"mixed":XCorrection.LastMask==7?"full_or_edge":"none");
+                }
             } else if(traceRow!=null) {
                 traceRow.Motion+=String.Format(CultureInfo.InvariantCulture," corrected={0:F2},{1:F2} xfix=off",dx,dy);
             }
@@ -679,6 +731,58 @@ namespace TouchpadMonitor {
             Check(corrector.Apply(320,0,7,320,312,328,true)==40,"xfix entry at prior cap");
             Check(corrector.Apply(384,0,7,384,376,392,true)==48,"xfix crosses prior cap");
             Check(corrector.Apply(240,0,7,360,0,360,true)==240,"xfix nonedge stalled contact rejected");
+            // v0.4.8 exact five-frame mixed X burst from v0.4.7 Report, Gesture 12.
+            // Test both directions; the subsequent subset loop tests every contact position.
+            foreach(int direction in new[]{1,-1}) {
+                corrector.ResetSession();
+                corrector.Apply(direction*13.3333333333,-4,7,direction*11,direction*14,direction*15,true);
+                corrector.Apply(direction*18.3333333333,-4,8,direction*17,direction*23,direction*15,true);
+                int[,] fixture={{23,208,160,8},{27,192,184,8},{23,152,160,7},{19,144,192,8},{16,160,208,7}};
+                for(int i=0;i<5;i++) {
+                    double a=direction*fixture[i,0], b=direction*fixture[i,1], c=direction*fixture[i,2];
+                    double expected=(a+b/8+c/8)/3;
+                    double actual=corrector.Apply((a+b+c)/3,-4,fixture[i,3],a,b,c,true);
+                    Check(Math.Abs(actual-expected)<0.0001&&corrector.LastMask==6&&corrector.LastMixed,"mixed report frame "+i);
+                }
+                Check(corrector.MixedFrames==5&&corrector.MixedContacts==10&&corrector.CorrectedFrames==5&&corrector.Bursts==1,"mixed report counters");
+                Check(Math.Abs(corrector.Apply(direction*17.6666666667,-3,8,direction*15,direction*18,direction*20,true)-direction*17.6666666667)<0.0001&&corrector.LastMask==0,"mixed burst returns immediately to normal");
+            }
+            foreach(int mask in new[]{1,2,3,4,5,6}) {
+                corrector.ResetSession();
+                corrector.Apply(18,0,8,17,18,19,true);
+                corrector.Apply(20,0,8,19,20,21,true);
+                double a=(mask&1)!=0?160:20, b=(mask&2)!=0?168:21, c=(mask&4)!=0?152:19;
+                Check(corrector.Apply((a+b+c)/3,0,8,a,b,c,true)==20&&corrector.LastMask==mask,"mixed subset "+mask);
+                Check(corrector.Apply(160,0,8,160,160,160,true)==20&&corrector.LastMask==7,"mixed to full");
+                Check(corrector.Apply((a+b+c)/3,0,8,a,b,c,true)==20&&corrector.LastMask==mask,"full to mixed");
+            }
+            corrector.ResetSession();
+            corrector.Apply(48,0,8,47,48,49,true);
+            corrector.Apply(56,0,8,55,56,57,true);
+            Check(corrector.Apply((56.0+448+448)/3,0,8,56,448,448,true)==56&&corrector.LastMask==6,"quantized normal peer preserved");
+            corrector.ResetSession();
+            corrector.Apply(18,0,8,17,18,19,true); corrector.Apply(20,0,8,19,20,21,true);
+            Check(corrector.Apply(124,0,8,20,175,177,true)==124&&corrector.LastMask==0,"nonquantized disagreement not guessed");
+            corrector.ResetSession();
+            corrector.Apply(18,0,8,17,18,19,true); corrector.Apply(20,0,8,19,20,21,true);
+            Check(corrector.Apply(120,50,8,20,160,180,true)==120&&corrector.LastMask==0,"mixed diagonal rejected");
+            corrector.ResetSession();
+            Check(corrector.Apply(120,0,8,24,168,168,true)==120&&corrector.LastMask==0,"mixed needs motion history");
+            corrector.ResetSession();
+            corrector.Apply(18,0,8,17,18,19,true); corrector.Apply(20,0,8,19,20,21,true);
+            Check(corrector.Apply(120,0,8,24,168,168,false)==120&&corrector.LastMask==0,"mixed invalid timing rejected");
+            corrector.ResetSession();
+            corrector.Apply(18,0,8,17,18,19,true); corrector.Apply(20,0,8,19,20,21,true);
+            Check(corrector.Apply(120,0,8,24,168,168,true,true,false,false)==120&&corrector.LastMask==0,"edge cannot initiate mixed");
+            corrector.ResetSession();
+            corrector.Apply(18,0,8,17,18,19,true); corrector.Apply(20,0,8,19,20,21,true);
+            Check(corrector.Apply(100,0,8,-20,160,160,true)==100&&corrector.LastMask==0,"opposite direction peer rejected");
+            corrector.ResetSession();
+            corrector.Apply(18,0,8,17,18,19,true); corrector.Apply(20,0,8,19,20,21,true);
+            for(int k=0;k<12;k++) Check(corrector.Apply(113.3333333333,0,8,20,160,160,true)==20,"mixed bounded burst frame");
+            Check(corrector.Apply(113.3333333333,0,8,20,160,160,true)>100&&corrector.LastMask==0,"mixed burst limit preserved");
+            corrector.ResetState();
+            Check(corrector.Apply(113.3333333333,0,8,20,160,160,true)>100&&corrector.LastMask==0,"mixed reset drops old motion history");
             // End-to-end fake mouse test: use raw position increments; after the burst
             // the next raw anchor must not cause a reverse or catch-up jump.
             var fixMouse=new FakeMouse();
@@ -719,9 +823,18 @@ namespace TouchpadMonitor {
                 Check(rMouse.LastDX==direction*16,"resumed xfix continuation");
                 pos+=direction*16; r.Frame(Contacts(3,pos,4),1,1265,12750);
                 Check(rMouse.LastDX==direction*16,"resumed raw anchor preserved");
-                r.Frame(Contacts(0,0),1,1272,12820);
-                r.Tick(2271); Check(rMouse.Held,"1000ms grace holds until deadline");
-                r.Tick(2272); Check(!rMouse.Held&&rMouse.Downs==1&&rMouse.Ups==1,"1000ms deadline releases once");
+                // Same raw baseline, two contacts now report an x8 delta while one does not.
+                var mixedContacts=Contacts(3,pos,4);
+                for(int k=0;k<3;k++) {
+                    Contact c=mixedContacts[k];
+                    c.X=(uint)((int)c.X.Value+direction*(k==0?16:128));
+                    mixedContacts[k]=c;
+                }
+                r.Frame(mixedContacts,1,1272,12820);
+                Check(rMouse.LastDX==direction*16&&r.XCorrection.LastMask==6&&r.XCorrection.MixedFrames==1&&rMouse.Downs==1,"resumed mixed xfix and one DOWN");
+                r.Frame(Contacts(0,0),1,1279,12890);
+                r.Tick(2278); Check(rMouse.Held,"1000ms grace holds until deadline");
+                r.Tick(2279); Check(!rMouse.Held&&rMouse.Downs==1&&rMouse.Ups==1,"1000ms deadline releases once");
                 Check(r.Trace.Lines().Any(line=>line.EndsWith(" RESUME")),"trace records resume event");
                 Check(r.Trace.Lines().Any(line=>line.EndsWith(" RESUME_MOTION"))&&r.Trace.Lines().Any(line=>line.Contains("xfix=applied")),"trace captures delayed resumed motion and correction");
             }
