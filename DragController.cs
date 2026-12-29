@@ -158,24 +158,25 @@ namespace TouchpadMonitor {
 
     internal enum DragState { Disabled, Idle, Ready, Dragging, ReleasePending, WaitForLift }
 
-    // Opt-in, bounded recording of complete HID frames around a successful mouse DOWN.
+    // Opt-in, bounded recording around a successful mouse DOWN or drag RESUME.
     // No file writes or UI updates in the input loop.
     internal sealed class OnsetTrace {
         internal const int PreMs=200,PostMs=250,MaxPre=128,MaxRows=256,MaxGestures=12;
         internal sealed class Row {
             internal long Time;
-            internal bool Start;
+            internal bool Start, Resume, ResumeMotion;
             internal string Before,After,Contacts,CursorBefore,CursorAfter,Motion="NA";
             internal uint? Scan;
             internal double Dt,Scale;
             internal string Format(long origin) {
                 return String.Format(CultureInfo.InvariantCulture,
                     "t={0,5}ms scan={1} dt={2:F2} scale={3:F5} {4}->{5} {6} {7} cursor_before={8} cursor_after={9}{10}",
-                    Time-origin,Scan.HasValue?Scan.Value.ToString(CultureInfo.InvariantCulture):"NA",Dt,Scale,Before,After,Contacts,Motion,CursorBefore,CursorAfter,Start?" DOWN":"");
+                    Time-origin,Scan.HasValue?Scan.Value.ToString(CultureInfo.InvariantCulture):"NA",Dt,Scale,Before,After,Contacts,Motion,CursorBefore,CursorAfter,Start?" DOWN":Resume?" RESUME":ResumeMotion?" RESUME_MOTION":"");
             }
         }
         private sealed class Capture {
-            internal long Origin;
+            internal long Origin, End;
+            internal string Event;
             internal readonly List<Row> Rows=new List<Row>();
         }
         private readonly Queue<Row> pre=new Queue<Row>();
@@ -186,26 +187,30 @@ namespace TouchpadMonitor {
         internal void Reset() { pre.Clear(); captures.Clear(); active=null; }
         internal bool ShouldSample(long now,DragState state) {
             if(!Enabled) return false;
-            if(active!=null && now-active.Origin>PostMs) active=null;
-            return active!=null||state==DragState.Idle||state==DragState.Ready;
+            if(active!=null && now>active.End) active=null;
+            // Keep a short rolling pre-history, including the last moving frames before lift.
+            // This extra sampling is strictly opt-in; normal input processing is unchanged.
+            return state!=DragState.Disabled;
         }
         internal void Record(Row row) {
             if(!Enabled) return;
             while(pre.Count>0&&(row.Time-pre.Peek().Time>PreMs||pre.Count>=MaxPre)) pre.Dequeue();
-            if(row.Start) {
-                active=new Capture{Origin=row.Time};
+            // If fingers settle for >250ms, retain a second capture centered on actual motion.
+            if(row.Start||row.Resume||(row.ResumeMotion&&(active==null||row.Time>active.End||active.Rows.Count>=MaxRows))) {
+                active=new Capture{Origin=row.Time,End=row.Time+PostMs,Event=row.Start?"DOWN":row.Resume?"RESUME":"RESUME_MOTION"};
                 active.Rows.AddRange(pre);
                 captures.Enqueue(active);
                 while(captures.Count>MaxGestures) captures.Dequeue();
                 pre.Clear();
             }
-            if(active!=null&&row.Time-active.Origin<=PostMs&&active.Rows.Count<MaxRows) active.Rows.Add(row);
-            if(!row.Start&&(row.Before=="Idle"||row.Before=="Ready")) pre.Enqueue(row);
+            if(active!=null && row.ResumeMotion) active.End=Math.Max(active.End,row.Time+PostMs);
+            if(active!=null&&row.Time<=active.End&&active.Rows.Count<MaxRows) active.Rows.Add(row);
+            pre.Enqueue(row);
         }
         internal IEnumerable<string> Lines() {
             int i=0;
             foreach(var capture in captures) {
-                yield return "Gesture "+(++i)+" | frames="+capture.Rows.Count;
+                yield return "Gesture "+(++i)+" | frames="+capture.Rows.Count+" | event="+capture.Event;
                 foreach(var row in capture.Rows) yield return row.Format(capture.Origin);
             }
         }
@@ -277,6 +282,10 @@ namespace TouchpadMonitor {
         internal bool XCorrectionEnabled;
         internal readonly XAxisCorrection XCorrection=new XAxisCorrection();
         private long onsetAt=-1;
+        // A resumed drag owns the same button but starts a new motion segment.
+        // Start correction timing at the FIRST nonzero displacement, not while fingers settle.
+        private bool resumeMotionPending;
+        internal int Resumes { get; private set; }
         internal readonly OnsetTrace Trace=new OnsetTrace();
         private OnsetTrace.Row traceRow;
         internal int RecoveredGestures;
@@ -324,7 +333,7 @@ namespace TouchpadMonitor {
             State=state; Note=why;
         }
         private void ClearMotion() {
-            previous.Clear(); readyX=readyY=0; filter.Reset(); startRamp.Reset(); XCorrection.ResetState(); onsetAt=-1;
+            previous.Clear(); readyX=readyY=0; filter.Reset(); startRamp.Reset(); XCorrection.ResetState(); onsetAt=-1; resumeMotionPending=false;
         }
         internal bool Enable(long now,bool requireLift=false) {
             if(owned) return false;
@@ -413,7 +422,7 @@ namespace TouchpadMonitor {
             }
             if(n>3) { Lock("Four or more fingers; lift all fingers.",now); return; }
             if(n<3) {
-                previous.Clear(); readyX=readyY=0; filter.Reset(); startRamp.Reset(); XCorrection.ResetState(); onsetAt=-1;
+                ClearMotion();
                 if(owned) {
                     if(DelayMs==0) Finish("Fingers lifted.",now);
                     else if(State!=DragState.ReleasePending) { releaseAt=now+DelayMs; Change(DragState.ReleasePending,"Waiting for fingers to return."); }
@@ -430,7 +439,16 @@ namespace TouchpadMonitor {
             }
             if(State==DragState.ReleasePending && owned) {
                 if(!mouse.Reanchor()) { Failed("Cursor reanchor failed",now); return; }
-                filter.Reset(); startRamp.Reset(); XCorrection.ResetState(); onsetAt=-1; Anchor(current); Change(DragState.Dragging,"Resumed; new baseline."); return;
+                // Never emit a move or another DOWN on the baseline frame.
+                ClearMotion();
+                Anchor(current);
+                resumeMotionPending=true;
+                if(traceRow!=null) {
+                    traceRow.Resume=true;
+                    traceRow.Motion="baseline reset; remaining_grace_ms="+(releaseAt-now);
+                }
+                releaseAt=0; Resumes++;
+                Change(DragState.Dragging,"Resumed; new baseline; motion onset rearmed."); return;
             }
             if(State==DragState.Idle) {
                 XCorrection.ResetState(); onsetAt=-1; Anchor(current); Change(DragState.Ready,"Three fingers; waiting for movement."); return;
@@ -452,6 +470,12 @@ namespace TouchpadMonitor {
             if(Math.Abs(dx)>550 || Math.Abs(dy)>550) {
                 Anchor(current); readyX=readyY=0; filter.Reset(); startRamp.Reset(); XCorrection.ResetState(); log("Ignored abrupt coordinate jump"); return;
             }
+            bool resumingMotion=State==DragState.Dragging && owned && resumeMotionPending && (dx!=0 || dy!=0);
+            if(resumingMotion) {
+                onsetAt=now;
+                resumeMotionPending=false;
+                if(traceRow!=null) { traceRow.ResumeMotion=true; traceRow.Motion+=" resume_motion_start"; }
+            }
             if(XCorrectionEnabled && Mode!=MotionMode.Legacy && Math.Abs(scale-1.0)<0.000001 &&
                 (State==DragState.Ready||(State==DragState.Dragging&&onsetAt>=0&&now-onsetAt<=XAxisCorrection.OnsetMs))) {
                 double x1=current[active[0].Id].X-previous[active[0].Id].X;
@@ -465,6 +489,8 @@ namespace TouchpadMonitor {
                     current[active[0].Id].X==edgeX,current[active[1].Id].X==edgeX,current[active[2].Id].X==edgeX);
                 if(XCorrection.Bursts!=priorBursts) log("X-axis correction: x8 burst detected");
                 if(traceRow!=null) traceRow.Motion+=String.Format(CultureInfo.InvariantCulture," corrected={0:F2},{1:F2} xfix={2}",dx,dy,dx!=original?"applied":"pass");
+            } else if(traceRow!=null) {
+                traceRow.Motion+=String.Format(CultureInfo.InvariantCulture," corrected={0:F2},{1:F2} xfix=off",dx,dy);
             }
             // Retain the raw position as the next baseline, even when displacement was corrected.
             Anchor(current);
@@ -482,6 +508,7 @@ namespace TouchpadMonitor {
             double pixelX=dx*Gain,pixelY=dy*Gain;
             if(SoftStart && Mode!=MotionMode.Legacy) {
                 if(starting) startRamp.Begin(ref pixelX,ref pixelY,Threshold*Gain);
+                else if(resumingMotion) startRamp.Begin(ref pixelX,ref pixelY,0);
                 else startRamp.Apply(ref pixelX,ref pixelY,dt);
             }
             int ix,iy; filter.Step(pixelX,pixelY,dt,Mode,out ix,out iy);
@@ -498,11 +525,11 @@ namespace TouchpadMonitor {
 
     public static class DragSelfTest {
         private sealed class FakeMouse : IMouseOutput {
-            internal int Downs,Ups,Moves,DX,DY,LastDX,LastDY;
-            internal bool Held,Existing,FailDown,FailMove,FailUp;
+            internal int Downs,Ups,Moves,DX,DY,LastDX,LastDY,Reanchors;
+            internal bool Held,Existing,FailDown,FailMove,FailUp,FailReanchor;
             public bool Busy { get { return Existing || Held; } }
             public string Error { get { return "simulated failure"; } }
-            public bool Reanchor() { return true; }
+            public bool Reanchor() { Reanchors++; return !FailReanchor; }
             public bool Down() { if(FailDown) return false; Held=true; Downs++; return true; }
             public bool Up() { if(FailUp) return false; Held=false; Ups++; return true; }
             public bool Move(int x,int y) { if(FailMove) return false; Moves++; DX+=x; DY+=y; LastDX=x; LastDY=y; return true; }
@@ -666,6 +693,88 @@ namespace TouchpadMonitor {
             fixDrag.Frame(Contacts(3,264),1,28,380);
             Check(fixMouse.LastDX==16,"xfix raw baseline preserved");
             fixDrag.Disable("test",29);
+            // v0.4.7 regression: the correction window was disabled after resuming a held drag.
+            // Test either direction, a long grace period, fingers settling beyond the old onset window,
+            // and the same x8 signature as the original device trace, without a new DOWN.
+            foreach(int direction in new[]{1,-1}) {
+                var rMouse=new FakeMouse();
+                var r=new DragController(rMouse,delegate(string msg){});
+                r.XCorrectionEnabled=true; r.Mode=MotionMode.Direct; r.SoftStart=false; r.Gain=1;
+                r.Threshold=5; r.DelayMs=1000; r.Trace.Enabled=true; r.Enable(0);
+                r.Frame(Contacts(3,1200),1,0,100);
+                r.Frame(Contacts(3,1210),1,7,170);
+                r.Frame(Contacts(0,0),1,20,300);
+                r.Tick(900);
+                int beforeResume=rMouse.DX;
+                r.Frame(Contacts(3,1800,4),1,950,9600);
+                Check(rMouse.Held&&rMouse.Downs==1&&rMouse.Reanchors==1&&rMouse.DX==beforeResume&&r.Resumes==1,"long grace resume baseline only");
+                for(int i=1;i<=40;i++) r.Frame(Contacts(3,1800,4),1,950+i*7,(uint)(9600+i*70));
+                Check(rMouse.DX==beforeResume,"stationary resume does not move");
+                int pos=1800;
+                pos+=direction*13; r.Frame(Contacts(3,pos,4),1,1237,12470);
+                pos+=direction*15; r.Frame(Contacts(3,pos,4),1,1244,12540);
+                pos+=direction*120; r.Frame(Contacts(3,pos,4),1,1251,12610);
+                Check(rMouse.LastDX==direction*15&&r.XCorrection.CorrectedFrames==1,"xfix rearmed after resumed motion");
+                pos+=direction*128; r.Frame(Contacts(3,pos,4),1,1258,12680);
+                Check(rMouse.LastDX==direction*16,"resumed xfix continuation");
+                pos+=direction*16; r.Frame(Contacts(3,pos,4),1,1265,12750);
+                Check(rMouse.LastDX==direction*16,"resumed raw anchor preserved");
+                r.Frame(Contacts(0,0),1,1272,12820);
+                r.Tick(2271); Check(rMouse.Held,"1000ms grace holds until deadline");
+                r.Tick(2272); Check(!rMouse.Held&&rMouse.Downs==1&&rMouse.Ups==1,"1000ms deadline releases once");
+                Check(r.Trace.Lines().Any(line=>line.EndsWith(" RESUME")),"trace records resume event");
+                Check(r.Trace.Lines().Any(line=>line.EndsWith(" RESUME_MOTION"))&&r.Trace.Lines().Any(line=>line.Contains("xfix=applied")),"trace captures delayed resumed motion and correction");
+            }
+            // Re-arm Soft Start on first nonzero resumed move, no activation threshold or delayed replay.
+            foreach(MotionMode resumedMode in new[]{MotionMode.Direct,MotionMode.Smooth,MotionMode.Balanced,MotionMode.Legacy}) {
+                var rMouse=new FakeMouse(); var r=Start(rMouse); r.Mode=resumedMode;
+                r.Gain=1; r.DelayMs=350; r.Trace.Enabled=true;
+                r.Frame(Contacts(0,0),1,30);
+                int beforeResume=rMouse.DX;
+                r.Frame(Contacts(3,900),1,300);
+                r.Frame(Contacts(3,900),1,307);
+                r.Frame(Contacts(3,1000),1,314);
+                int first=rMouse.DX-beforeResume;
+                Check(resumedMode==MotionMode.Legacy?first==100:first>0&&first<=4,"resumed soft-start respects mode");
+                for(int i=1;i<=5;i++) r.Frame(Contacts(3,1000+i*100),1,314+i*7);
+                Check(Math.Abs(rMouse.LastDX-100)<=3,"resumed ramp returns to full gain");
+                Check(rMouse.Downs==1&&rMouse.Ups==0,"resume retains button");
+                r.Disable("test",360);
+                Check(rMouse.Ups==1&&!rMouse.Held,"resume stop releases once");
+            }
+            // Repeated clutching: every new baseline discards previous motion; one button pair.
+            m=new FakeMouse(); d=new DragController(m,delegate(string msg){});
+            d.Mode=MotionMode.Direct; d.SoftStart=false; d.Gain=1; d.DelayMs=1000; d.Enable(0);
+            d.Frame(Contacts(3,100),1,0); d.Frame(Contacts(3,140),1,7);
+            long repeatedNow=7;
+            for(int i=0;i<20;i++) {
+                d.Frame(Contacts(0,0),1,repeatedNow+=7);
+                d.Tick(repeatedNow+800);
+                int prior=m.DX;
+                d.Frame(Contacts(3,800+i*20,i%2*3),1,repeatedNow+=850);
+                Check(m.Held&&m.DX==prior,"repeated resume has no baseline jump");
+                d.Frame(Contacts(3,820+i*20,i%2*3),1,repeatedNow+=7);
+                Check(m.LastDX==20,"repeated resume uses fresh delta");
+            }
+            d.Disable("test",repeatedNow+1);
+            Check(m.Downs==1&&m.Ups==1&&d.Resumes==20&&m.DX==440,"repeated clutch one button pair");
+            // A late return must never silently extend an expired grace period.
+            m=new FakeMouse(); d=Start(m); d.DelayMs=1000;
+            d.Frame(Contacts(0,0),1,30); d.Frame(Contacts(3,600),1,1030);
+            Check(m.Ups==1&&m.Downs==1&&!m.Held&&d.State==DragState.Ready&&d.Resumes==0,"expired return starts new ready gesture");
+            d.Frame(Contacts(3,700),1,1037); Check(m.Downs==2&&m.Held,"new gesture after expired grace"); d.Disable("test",1040);
+            m=new FakeMouse(); d=Start(m); d.DelayMs=350;
+            d.Frame(Contacts(0,0),1,30); m.FailReanchor=true; d.Frame(Contacts(3,600),1,300);
+            Check(!m.Held&&m.Ups==1&&d.State==DragState.WaitForLift,"failed resume reanchor releases safely");
+            // No change in injected motion when the trace checkbox is enabled.
+            foreach(bool traceEnabled in new[]{false,true}) {
+                var rMouse=new FakeMouse(); var r=new DragController(rMouse,delegate(string msg){});
+                r.Mode=MotionMode.Direct; r.Gain=1; r.SoftStart=false; r.DelayMs=350; r.Trace.Enabled=traceEnabled; r.Enable(0);
+                r.Frame(Contacts(3,100),1,0); r.Frame(Contacts(3,140),1,7);
+                r.Frame(Contacts(0,0),1,14); r.Frame(Contacts(3,900),1,280); r.Frame(Contacts(3,915),1,287);
+                Check(rMouse.DX==55&&rMouse.Downs==1&&rMouse.Moves==2,"trace and soft-start off preserve resume motion");
+                r.Disable("test",300);
+            }
             var resumeMouse=new FakeMouse();
             var resumeDrag=new DragController(resumeMouse,delegate(string msg){});
             resumeDrag.Enable(0,true);

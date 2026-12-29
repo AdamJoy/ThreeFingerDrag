@@ -521,7 +521,7 @@ namespace TouchpadMonitor {
         private readonly CheckBox noCoalesce=new CheckBox{Text="Uncoalesced moves",Checked=false,AutoSize=true};
         private readonly CheckBox softStart=new CheckBox{Text="Soft Start",Checked=true,AutoSize=true};
         private readonly CheckBox xCorrection=new CheckBox{Text="X-axis correction",Checked=true,AutoSize=true,Padding=new Padding(4,5,0,0)};
-        private readonly CheckBox traceStart=new CheckBox{Text="Trace start (test)",Checked=false,AutoSize=true,Padding=new Padding(4,5,0,0)};
+        private readonly CheckBox traceStart=new CheckBox{Text="Trace start/resume (test)",Checked=false,AutoSize=true,Padding=new Padding(4,5,0,0)};
         private long cpuWall,cpuMoves;
         private double cpuLast,cpuActiveTotal,cpuActiveMax;
         private int cpuActiveSamples;
@@ -564,7 +564,7 @@ namespace TouchpadMonitor {
         private readonly Queue<string> dragEvents=new Queue<string>();
         private readonly CheckBox enable=new CheckBox{Text="Enable drag",AutoSize=true,Enabled=false};
         private readonly NumericUpDown gain=new NumericUpDown{Minimum=10,Maximum=200,Value=55,Width=62,Increment=5};
-        private readonly NumericUpDown delay=new NumericUpDown{Minimum=0,Maximum=350,Value=110,Width=62,Increment=10};
+        private readonly NumericUpDown delay=new NumericUpDown{Minimum=0,Maximum=AppSettings.MaxReleaseMs,Value=110,Width=62,Increment=10};
         private readonly NumericUpDown threshold=new NumericUpDown{Minimum=5,Maximum=100,Value=18,Width=62};
         private readonly Label dragStatus=new Label{Dock=DockStyle.Fill};
         private bool hotkeyRegistered,sessionRegistered,updatingEnable,enablePrompt,promptCanceled;
@@ -663,7 +663,7 @@ namespace TouchpadMonitor {
         internal MonitorForm(bool startInTray) {
             initialTray=startInTray;
             drag=new DragController(output,AddDragEvent);
-            Text="ThreeFinger Drag | v0.4.6"+(Program.IsElevated?" (Administrator)":" (Standard)");
+            Text="ThreeFinger Drag | v0.4.7"+(Program.IsElevated?" (Administrator)":" (Standard)");
             ClientSize=new Size(950,440); MinimumSize=new Size(850,475);
             Font=new Font("Segoe UI",10); BackColor=Color.White;
             var root=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=12, Padding=new Padding(18) };
@@ -959,17 +959,17 @@ namespace TouchpadMonitor {
             int timerBeforeSave=timer.Interval;
             StopDrag("Saving diagnostic report.");
             string perfBeforeSave=performance.Report(Now,total,drag.Moves,rawCapacity,packetBuffer.Length,timerBeforeSave);
-            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v046-report.txt",OverwritePrompt=true}) {
+            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v047-report.txt",OverwritePrompt=true}) {
                 if(dialog.ShowDialog(this)!=DialogResult.OK) return;
                 var sb=new StringBuilder();
-                sb.AppendLine("ThreeFinger Drag 0.4.6 diagnostic | "+DateTime.Now.ToString("s"));
+                sb.AppendLine("ThreeFinger Drag 0.4.7 diagnostic | "+DateTime.Now.ToString("s"));
                 sb.AppendLine("Auto-resume: option="+autoResume.Checked+" | successful restores="+resumeSuccesses+" | session notifications="+sessionRegistered);
                 sb.AppendLine("Before save: resume pending="+resumeBeforeSave);
                 sb.AppendLine("Privilege: "+(Program.IsElevated?"Administrator":"Standard"));
                 sb.AppendLine("Windows: "+Environment.OSVersion+" | 64-bit OS: "+Environment.Is64BitOperatingSystem);
                 sb.AppendLine(registrationMessage+" | Detected pads: "+pads.Count+" | Total: "+total);
                 sb.AppendLine("Last error: "+lastError);
-                sb.AppendLine("Drag state="+drag.State+" starts="+drag.Starts+" ends="+drag.Ends+" moves="+drag.Moves+" failures="+drag.Failures+" recoverable cancellations="+drag.RecoveredGestures);
+                sb.AppendLine("Drag state="+drag.State+" starts="+drag.Starts+" ends="+drag.Ends+" moves="+drag.Moves+" failures="+drag.Failures+" recoverable cancellations="+drag.RecoveredGestures+" drag continuations="+drag.Resumes);
                 sb.AppendLine("Settings: speed="+gain.Value+"% release="+delay.Value+"ms threshold="+threshold.Value+"; hotkey="+hotkeyRegistered);
                 sb.AppendLine("Motion: "+drag.Mode+" absolute-pixel="+output.PixelMode+" uncoalesced="+output.NoCoalesce+" lightweight="+quiet.Checked+" soft-start="+drag.SoftStart);
                 sb.AppendLine("Process CPU (intervals with injected moves, normalized over logical CPUs): "+CpuSummary);
@@ -979,10 +979,10 @@ namespace TouchpadMonitor {
                 sb.AppendLine("While lightweight mode is enabled: raw/frame diagnostic history sampled 1/8 and 1/4; motion processing still uses every complete frame.");
                 sb.AppendLine("X-axis correction: active in last session="+drag.XCorrectionEnabled+" | corrected frames="+drag.XCorrection.CorrectedFrames+" | bursts="+drag.XCorrection.Bursts);
                 sb.AppendLine("X-axis profile: selected device supported="+(Selected!=null&&Selected.SupportsXCorrection)+" (04F3:31C0 v2, 14-byte reports, scale=1; non-Legacy only)");
-                sb.AppendLine("Onset trace: "+(drag.Trace.Enabled?"enabled in last session":"disabled in last session")+" | captures="+drag.Trace.Count);
-                sb.AppendLine("Trace t=0 is successful DOWN; raw_scaled = per-frame normalized touch delta before threshold, corrected = normalized displacement after X correction, xfix = applied/pass, filter_in = scaled displacement after gain/optional Soft Start, out = filtered pixel delta.");
+                sb.AppendLine("Onset/resume trace: "+(drag.Trace.Enabled?"enabled in last session":"disabled in last session")+" | captures="+drag.Trace.Count);
+                sb.AppendLine("Trace t=0 is successful DOWN, RESUME, or delayed RESUME_MOTION; raw_scaled = per-frame normalized touch delta before threshold, corrected = normalized displacement after X correction, xfix = applied/pass/off, filter_in = scaled displacement after gain/optional Soft Start, out = filtered pixel delta.");
                 sb.AppendLine("Cursor before/after are physical screen coordinate snapshots; target is the last scheduled absolute position. SendInput may be queued; after is not an acknowledgement.");
-                sb.AppendLine("Limits: last 12 gestures, 200 ms before and 250 ms after DOWN, max 256 rows each; complete selected-pad frames only. No background file logging.");
+                sb.AppendLine("Limits: last 12 combined event captures, 200 ms before and 250 ms after event/first resumed motion, max 256 rows each; complete selected-pad frames only. No background file logging.");
                 foreach(string line in drag.Trace.Lines()) sb.AppendLine(line);
                 sb.AppendLine("Recent gesture transitions:");
                 foreach(string line in dragEvents) sb.AppendLine(line);

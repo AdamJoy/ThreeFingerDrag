@@ -10,6 +10,7 @@ namespace TouchpadMonitor {
     public sealed class AppSettings {
         public string Mode="Smooth";
         public int Speed=55;
+        public const int MaxReleaseMs=1000;
         public int Release=110;
         public int Threshold=18;
         public bool Lightweight=true;
@@ -25,7 +26,7 @@ namespace TouchpadMonitor {
             if(!Enum.TryParse<MotionMode>(Mode,false,out m) || !Enum.IsDefined(typeof(MotionMode),m)) Mode="Smooth";
             else Mode=m.ToString();
             Speed=Math.Max(10,Math.Min(200,Speed));
-            Release=Math.Max(0,Math.Min(350,Release));
+            Release=Math.Max(0,Math.Min(MaxReleaseMs,Release));
             Threshold=Math.Max(5,Math.Min(100,Threshold));
         }
     }
@@ -67,9 +68,12 @@ namespace TouchpadMonitor {
                 var saved=Load(path,out warning);
                 if(saved.Mode!="Direct"||saved.Speed!=81||saved.Release!=70||!saved.AutoEnable||saved.CloseToTray||saved.SoftStart||!saved.Uncoalesced||saved.XCorrection||saved.AutoResume||warning!="")
                     throw new InvalidOperationException("Settings round-trip failed");
-                saved.Speed=999; saved.Mode="INVALID"; Save(path,saved);
+                saved.Speed=999; saved.Release=9999; saved.Mode="INVALID"; Save(path,saved);
                 saved=Load(path,out warning);
-                if(saved.Mode!="Smooth"||saved.Speed!=200||warning!="") throw new InvalidOperationException("Settings validation failed");
+                if(saved.Mode!="Smooth"||saved.Speed!=200||saved.Release!=AppSettings.MaxReleaseMs||warning!="") throw new InvalidOperationException("Settings validation failed");
+                saved.Release=750; Save(path,saved); saved=Load(path,out warning);
+                if(saved.Release!=750||warning!="") throw new InvalidOperationException("Extended release round-trip failed");
+                saved.Release=-1; saved.Validate(); if(saved.Release!=0) throw new InvalidOperationException("Release lower bound failed");
                 File.WriteAllText(path,"<AppSettings><Mode>Smooth</Mode><Threshold>10</Threshold><Uncoalesced>false</Uncoalesced></AppSettings>");
                 saved=Load(path,out warning);
                 if(!saved.SoftStart||!saved.XCorrection||!saved.AutoResume||saved.Uncoalesced||saved.Threshold!=10||warning!="")
