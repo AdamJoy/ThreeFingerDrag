@@ -26,7 +26,7 @@ namespace TouchpadMonitor {
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
             try {
                 if(args.Any(x=>x=="--self-test")) {
-                    DragSelfTest.Run(); ResumePolicy.SelfTest(); SettingsStore.SelfTest(); return 0;
+                    DragSelfTest.Run(true); ResumePolicy.SelfTest(); SettingsStore.SelfTest(); PerformanceProbe.SelfTest(); return 0;
                 }
                 DragSelfTest.Run(); ResumePolicy.SelfTest();
                 using(var mutex=new System.Threading.Mutex(false,@"Local\ThreeFingerDrag-v02")) {
@@ -176,7 +176,7 @@ namespace TouchpadMonitor {
         internal static string ErrorText() { return new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message; }
     }
 
-    internal sealed class Contact {
+    internal struct Contact {
         internal uint Id;
         internal uint? X, Y;
         internal bool? Tip, Confidence;
@@ -197,12 +197,15 @@ namespace TouchpadMonitor {
         internal uint? LastCount, LastScan;
         internal string LastHex = "", State = "Waiting for reports";
         internal DateTime LastReport = DateTime.MinValue;
-        internal List<Contact> Latest = new List<Contact>();
+        internal readonly List<Contact> Latest = new List<Contact>(8);
         internal bool Complete, HasParsedFrame;
         internal bool? PhysicalClick;
         internal double CoordinateScale;
         private readonly Dictionary<byte,ushort[]> contactLinks=new Dictionary<byte,ushort[]>();
-        private List<Contact> pending = new List<Contact>();
+        private readonly List<Contact> pending = new List<Contact>(8);
+        private readonly List<Contact> reportContacts=new List<Contact>(8);
+        private readonly HashSet<uint> activeIds=new HashSet<uint>();
+        private static readonly ushort[] NoLinks=new ushort[0];
         private int expected;
         private uint? pendingScan;
         private IntPtr pp;
@@ -278,9 +281,9 @@ namespace TouchpadMonitor {
             uint? count=Global(0x54,report), scan=Global(0x56,report);
             LastCount=count; LastScan=scan;
             PhysicalClick=ButtonFlag(9,0,1,report);
-            var contacts=new List<Contact>();
+            List<Contact> contacts=reportContacts; contacts.Clear();
             // Use descriptor link collections instead of hard-coded byte offsets.
-            ushort[] links; if(!contactLinks.TryGetValue(report[0],out links)) links=new ushort[0];
+            ushort[] links; if(!contactLinks.TryGetValue(report[0],out links)) links=NoLinks;
             foreach(ushort link in links) {
                 uint? id=Read(0x0d,link,0x51,report);
                 if(!id.HasValue) continue;
@@ -289,7 +292,7 @@ namespace TouchpadMonitor {
             }
             if(!count.HasValue) {
                 // Some vendor-specific descriptors lack the standard frame count.
-                Latest=contacts; Complete=false; HasParsedFrame=false;
+                Latest.Clear(); Latest.AddRange(contacts); Complete=false; HasParsedFrame=false;
                 State="Partial report only: no Contact Count field"; return;
             }
             if(count.Value>0) {
@@ -299,29 +302,35 @@ namespace TouchpadMonitor {
                 expected=(int)count.Value;
             } else if(expected==0) {
                 // Zero without an incomplete frame is an empty frame.
-                Publish(new List<Contact>()); return;
+                Latest.Clear(); PublishLatest(); return;
             } else if(pendingScan.HasValue && scan.HasValue && pendingScan!=scan) {
                 Incomplete++; expected=0; pending.Clear(); Complete=false;
                 State="Incomplete hybrid frame; waiting for next frame"; return;
             }
             int remaining=expected-pending.Count;
-            pending.AddRange(contacts.Take(Math.Max(remaining,0)));
+            int take=Math.Min(contacts.Count,Math.Max(remaining,0));
+            for(int i=0;i<take;i++) pending.Add(contacts[i]);
             if(pending.Count>=expected) {
-                Publish(new List<Contact>(pending)); pending.Clear(); expected=0;
+                Latest.Clear(); Latest.AddRange(pending); PublishLatest(); pending.Clear(); expected=0;
             } else {
                 Complete=false;
                 State=String.Format("Collecting hybrid frame {0}/{1}",pending.Count,expected);
             }
         }
-        private void Publish(List<Contact> contacts) {
-            Latest=contacts; Complete=true; HasParsedFrame=true; Frames++;
+        private void PublishLatest() {
+            Complete=true; HasParsedFrame=true; Frames++;
             int? active=ActiveCount();
             if(active.HasValue) Peak=Math.Max(Peak,active.Value);
             State=active.HasValue ? "Complete frame" : "Complete frame; Tip Switch missing";
         }
         internal int? ActiveCount() {
-            if(!HasParsedFrame || Latest.Any(c=>!c.Tip.HasValue)) return null;
-            return Latest.Where(c=>c.Tip==true).Select(c=>c.Id).Distinct().Count();
+            if(!HasParsedFrame) return null;
+            activeIds.Clear();
+            foreach(var c in Latest) {
+                if(!c.Tip.HasValue) return null;
+                if(c.Tip==true) activeIds.Add(c.Id);
+            }
+            return activeIds.Count;
         }
         internal void ResetFrameAssembly() {
             expected=0; pending.Clear(); pendingScan=null;
@@ -461,6 +470,7 @@ namespace TouchpadMonitor {
             if(!tray.Visible || enablePrompt || exiting) return;
             if(drag.ButtonOwned) StopDrag("Hide window while button held.");
             Hide(); // keep the HWND and Raw Input registration alive
+            UpdateTimerCadence();
         }
         private void RestartElevated() {
             if(Program.IsElevated || exiting) return;
@@ -481,7 +491,8 @@ namespace TouchpadMonitor {
             if(!IsDisposed && drag.ButtonOwned) { exiting=false; ShowSettings(); }
         }
         internal void EmergencyCleanup() {
-            if(drag!=null && drag.ButtonOwned) drag.Disable("Process exit",Now);
+            try { if(drag!=null && drag.ButtonOwned) drag.Disable("Process exit",Now); }
+            finally { CleanupResources(); DisposeOwnedIcon(); }
         }
         private void RequestEnable(bool prompt,bool recovered=false) {
             if(drag.Enabled) return;
@@ -539,6 +550,14 @@ namespace TouchpadMonitor {
         }
         private IntPtr rawBuffer=IntPtr.Zero;
         private int rawCapacity;
+        private byte[] packetBuffer=new byte[0];
+        private static readonly uint RawHeaderSize=(uint)Marshal.SizeOf(typeof(Native.RawHeader));
+        private readonly PerformanceProbe performance=new PerformanceProbe();
+        private void UpdateTimerCadence() {
+            if(!constructed||exiting||IsDisposed||resourcesCleaned) return;
+            int target=PerformanceProbe.TimerCadence(drag.NeedsFastTick,resume.Pending,Visible);
+            if(timer.Interval!=target) timer.Interval=target;
+        }
         private readonly Label timingLabel=new Label{AutoSize=true,Padding=new Padding(6,6,0,0)};
         private long lastTimingView;
         private MotionMode ChosenMode { get { return (MotionMode)Math.Max(0,mode.SelectedIndex); } }
@@ -612,6 +631,7 @@ namespace TouchpadMonitor {
             SyncDragControls();
         }
         private void SyncDragControls() {
+            UpdateTimerCadence();
             updatingEnable=true; enable.Checked=drag.Enabled; updatingEnable=false;
             enable.Enabled=CanEnable;
             // Always permit turning an enabled gesture off.
@@ -643,7 +663,7 @@ namespace TouchpadMonitor {
         internal MonitorForm(bool startInTray) {
             initialTray=startInTray;
             drag=new DragController(output,AddDragEvent);
-            Text="ThreeFinger Drag | v0.4.5"+(Program.IsElevated?" (Administrator)":" (Standard)");
+            Text="ThreeFinger Drag | v0.4.6"+(Program.IsElevated?" (Administrator)":" (Standard)");
             ClientSize=new Size(950,440); MinimumSize=new Size(850,475);
             Font=new Font("Segoe UI",10); BackColor=Color.White;
             var root=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=12, Padding=new Padding(18) };
@@ -746,8 +766,12 @@ namespace TouchpadMonitor {
                 try { PollAutoResume(now); }
                 catch(Exception ex) { lastError="Auto-resume: "+ex.Message; StopDrag("Auto-resume failed; enable manually."); }
                 SampleCpu(now);
+                // Avoid process/GUI counter queries in a live gesture or auto-resume retry.
+                if(!drag.NeedsFastTick&&!resume.Pending)
+                    performance.SampleIfDue(now,total,drag.Moves,rawCapacity,packetBuffer.Length);
+                UpdateTimerCadence();
                 bool foreground=Visible && Form.ActiveForm==this && WindowState!=FormWindowState.Minimized;
-                int refreshInterval=drag.Enabled&&quiet.Checked?(foreground?200:1000):100;
+                int refreshInterval=!Visible?1000:(drag.Enabled&&quiet.Checked?(foreground?200:1000):100);
                 if(now-lastRefresh>=refreshInterval) {
                     lastRefresh=now;
                     // Skip table drawing while the gesture is operating in another app.
@@ -765,6 +789,8 @@ namespace TouchpadMonitor {
                 if(!sessionRegistered) AddDragEvent("Session notification registration failed: "+Native.ErrorText());
                 Register(); Scan(); SyncDragControls();
                 constructed=true;
+                performance.SampleIfDue(Now,total,drag.Moves,rawCapacity,packetBuffer.Length);
+                UpdateTimerCadence();
                 if(autoEnable.Checked) RequestEnable(false);
                 if(initialTray) {
                     HideToTray();
@@ -813,6 +839,7 @@ namespace TouchpadMonitor {
             if(selector.Items.Count>0 && selector.SelectedIndex<0) selector.SelectedIndex=0;
         }
         protected override void WndProc(ref Message m) {
+            if(resourcesCleaned) { base.WndProc(ref m); return; }
             try {
                 if(Program.ShowMessage!=0 && (uint)m.Msg==Program.ShowMessage && constructed) ShowSettings();
                 else if(m.Msg==0x0312 && m.WParam.ToInt64()==0x5446) StopDrag("Emergency hotkey activated.");
@@ -835,7 +862,14 @@ namespace TouchpadMonitor {
                     else if(code==6) { StopDrag("Unexpected critical resume; enable manually."); resume.Wake(ResumeBlock.Sleep,Now); SyncDragControls(); }
                 }
                 else if(m.Msg==0x0011 || m.Msg==0x0016) StopDrag("Windows shutdown.");
-                else if(m.Msg==0x00ff) ReadRaw(m.LParam);
+                else if(m.Msg==0x00ff) {
+                    long started=Stopwatch.GetTimestamp();
+                    try { ReadRaw(m.LParam); }
+                    finally {
+                        performance.RecordRaw(Stopwatch.GetTimestamp()-started);
+                        UpdateTimerCadence();
+                    }
+                }
                 else if(m.Msg==0x00fe) {
                     if(m.WParam.ToInt64()==2) RemovePad(m.LParam);
                     else if(m.WParam.ToInt64()==1) EnsurePad(m.LParam);
@@ -845,7 +879,7 @@ namespace TouchpadMonitor {
             base.WndProc(ref m);
         }
         private void ReadRaw(IntPtr rawHandle) {
-            uint size=0, hs=(uint)Marshal.SizeOf(typeof(Native.RawHeader));
+            uint size=0, hs=RawHeaderSize;
             if(Native.GetRawInputData(rawHandle,Native.Input,IntPtr.Zero,ref size,hs)==Native.Error || size<hs+8 || size>1024*1024) return;
             if(rawCapacity<(int)size) {
                 IntPtr replacement=Marshal.AllocHGlobal((int)size);
@@ -861,11 +895,12 @@ namespace TouchpadMonitor {
                 Pad pad=EnsurePad(header.Device); if(pad==null) return;
                 int reportSize=Marshal.ReadInt32(mem,(int)hs), count=Marshal.ReadInt32(mem,(int)hs+4);
                 if(reportSize<=0 || count<=0 || (long)reportSize*count>(long)got-hs-8) return;
-                byte[] packet=new byte[reportSize];
+                if(packetBuffer.Length!=reportSize) packetBuffer=new byte[reportSize];
+                byte[] packet=packetBuffer;
                 for(int i=0;i<count;i++) {
                     Marshal.Copy(IntPtr.Add(mem,(int)hs+8+i*reportSize),packet,0,reportSize);
                     long previousFrames=pad.Frames, previousIncomplete=pad.Incomplete;
-                    bool sampleRaw=!drag.Enabled || !quiet.Checked || pad.Reports%8==0;
+                    bool sampleRaw=!quiet.Checked || pad.Reports%8==0;
                     pad.Process(packet,sampleRaw); total++;
                     if(drag.Enabled && pad==Selected && pad.Incomplete!=previousIncomplete)
                         drag.CancelGesture("Incomplete HID frame: wait for lift.",Now);
@@ -882,7 +917,7 @@ namespace TouchpadMonitor {
                                 StopDrag("Physical touchpad click during gesture.");
                             else drag.Frame(pad.Latest,pad.CoordinateScale,Now,pad.LastScan);
                         }
-                        if(!drag.Enabled || !quiet.Checked || pad.Frames%4==0) {
+                        if(!quiet.Checked || pad.Frames%4==0) {
                         string line=String.Format("{0:HH:mm:ss.fff} {1} contacts={2} peak={3} [{4}]",DateTime.Now,pad.Name,Show(pad.ActiveCount()),pad.Peak,
                             String.Join("; ",pad.Latest.Select(c=>String.Format("id={0} x={1} y={2} tip={3}",c.Id,Show(c.X),Show(c.Y),FlagText(c.Tip))).ToArray()));
                         samples.Enqueue(line); while(samples.Count>240) samples.Dequeue();
@@ -921,11 +956,13 @@ namespace TouchpadMonitor {
         }
         private void SaveReport() {
             string resumeBeforeSave=resume.Pending+" | blocks="+resume.Blocks+" | state="+drag.State+" | note="+drag.Note;
+            int timerBeforeSave=timer.Interval;
             StopDrag("Saving diagnostic report.");
-            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v045-report.txt",OverwritePrompt=true}) {
+            string perfBeforeSave=performance.Report(Now,total,drag.Moves,rawCapacity,packetBuffer.Length,timerBeforeSave);
+            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v046-report.txt",OverwritePrompt=true}) {
                 if(dialog.ShowDialog(this)!=DialogResult.OK) return;
                 var sb=new StringBuilder();
-                sb.AppendLine("ThreeFinger Drag 0.4.5 diagnostic | "+DateTime.Now.ToString("s"));
+                sb.AppendLine("ThreeFinger Drag 0.4.6 diagnostic | "+DateTime.Now.ToString("s"));
                 sb.AppendLine("Auto-resume: option="+autoResume.Checked+" | successful restores="+resumeSuccesses+" | session notifications="+sessionRegistered);
                 sb.AppendLine("Before save: resume pending="+resumeBeforeSave);
                 sb.AppendLine("Privilege: "+(Program.IsElevated?"Administrator":"Standard"));
@@ -936,6 +973,7 @@ namespace TouchpadMonitor {
                 sb.AppendLine("Settings: speed="+gain.Value+"% release="+delay.Value+"ms threshold="+threshold.Value+"; hotkey="+hotkeyRegistered);
                 sb.AppendLine("Motion: "+drag.Mode+" absolute-pixel="+output.PixelMode+" uncoalesced="+output.NoCoalesce+" lightweight="+quiet.Checked+" soft-start="+drag.SoftStart);
                 sb.AppendLine("Process CPU (intervals with injected moves, normalized over logical CPUs): "+CpuSummary);
+                sb.AppendLine(perfBeforeSave);
                 sb.AppendLine(String.Format("Last enable session timing: arrival samples={0} average={1:F2}ms max={2:F2}ms burst(<=1ms)={3} gaps(>25ms)={4}",drag.TimingSamples,drag.AvgArrival,drag.MaxArrival,drag.BurstFrames,drag.LongGaps));
                 sb.AppendLine(String.Format("Scan timing: samples={0} avg={1:F2}ms (valid 1..30ms)",drag.ScanSamples,drag.AvgScan));
                 sb.AppendLine("While lightweight mode is enabled: raw/frame diagnostic history sampled 1/8 and 1/4; motion processing still uses every complete frame.");
@@ -975,20 +1013,44 @@ namespace TouchpadMonitor {
             }
             base.OnFormClosing(e);
         }
-        protected override void OnFormClosed(FormClosedEventArgs e) {
-            StopDrag("Closed.");
-            tray.Visible=false; tray.Dispose(); if(trayMenu!=null) trayMenu.Dispose();
-            if(hotkeyRegistered) Native.UnregisterHotKey(Handle,0x5446);
-            if(sessionRegistered) Native.WTSUnRegisterSessionNotification(Handle);
-            timer.Stop(); timer.Dispose();
-            if(registered) {
-                var r=new Native.RawRegistration { Page=0x0d,Usage=0x05,Flags=1,Target=IntPtr.Zero };
-                Native.RegisterRawInputDevices(new[]{r},1,(uint)Marshal.SizeOf(typeof(Native.RawRegistration)));
+        private bool resourcesCleaned;
+        private static void TryCleanup(Action action) {
+            try { action(); } catch(Exception ex) { Debug.WriteLine("Cleanup: "+ex.Message); }
+        }
+        // Normal close and Application.Run's finally both reach this method.
+        // Cleanup is idempotent and one failing disposal does not stop the rest.
+        private void CleanupResources() {
+            if(resourcesCleaned) return;
+            resourcesCleaned=true; exiting=true;
+            TryCleanup(delegate { timer.Stop(); timer.Dispose(); });
+            if(IsHandleCreated) {
+                TryCleanup(delegate { if(hotkeyRegistered) Native.UnregisterHotKey(Handle,0x5446); });
+                TryCleanup(delegate { if(sessionRegistered) Native.WTSUnRegisterSessionNotification(Handle); });
             }
-            foreach(var p in pads.Values) p.Dispose();
-            if(rawBuffer!=IntPtr.Zero) { Marshal.FreeHGlobal(rawBuffer); rawBuffer=IntPtr.Zero; rawCapacity=0; }
-            base.OnFormClosed(e);
-            if(ownedIcon!=null) { ownedIcon.Dispose(); ownedIcon=null; }
+            hotkeyRegistered=sessionRegistered=false;
+            TryCleanup(delegate {
+                if(registered) {
+                    var r=new Native.RawRegistration { Page=0x0d,Usage=0x05,Flags=1,Target=IntPtr.Zero };
+                    Native.RegisterRawInputDevices(new[]{r},1,(uint)Marshal.SizeOf(typeof(Native.RawRegistration)));
+                }
+            });
+            registered=false;
+            TryCleanup(delegate { tray.Visible=false; });
+            TryCleanup(delegate { tray.Dispose(); });
+            TryCleanup(delegate { if(trayMenu!=null) trayMenu.Dispose(); });
+            foreach(var p in pads.Values) TryCleanup(p.Dispose);
+            pads.Clear(); packetBuffer=new byte[0];
+            TryCleanup(delegate { if(rawBuffer!=IntPtr.Zero) { Marshal.FreeHGlobal(rawBuffer); rawBuffer=IntPtr.Zero; rawCapacity=0; } });
+        }
+        private void DisposeOwnedIcon() {
+            TryCleanup(delegate { if(ownedIcon!=null) { ownedIcon.Dispose(); ownedIcon=null; } });
+        }
+        protected override void OnFormClosed(FormClosedEventArgs e) {
+            try { StopDrag("Closed."); }
+            finally {
+                CleanupResources();
+                try { base.OnFormClosed(e); } finally { DisposeOwnedIcon(); }
+            }
         }
     }
 }

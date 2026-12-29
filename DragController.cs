@@ -36,6 +36,8 @@ namespace TouchpadMonitor {
         internal bool PixelMode=true, NoCoalesce=true;
         private int left,top,width,height,targetX,targetY;
         private bool anchored;
+        private readonly Input[] sendBuffer=new Input[1];
+        private static readonly int InputSize=Marshal.SizeOf(typeof(Input));
         private IntPtr EnterDpi() {
             try {
                 IntPtr old=SetThreadDpiAwarenessContext(new IntPtr(-4)); // per-monitor v2 (Windows 10 1703+)
@@ -68,10 +70,10 @@ namespace TouchpadMonitor {
         public string Error { get { return error; } }
         public bool Busy { get { return (GetAsyncKeyState(1)&0x8000)!=0 || (GetAsyncKeyState(2)&0x8000)!=0; } }
         private bool Emit(uint flags,int x,int y) {
-            int size=Marshal.SizeOf(typeof(Input));
+            int size=InputSize;
             if(size!=(IntPtr.Size==8?40:28)) { error="Invalid INPUT struct size"; return false; }
-            var item=new Input{Type=0,Mouse=new MouseInput{Dx=x,Dy=y,Flags=flags,ExtraInfo=new UIntPtr(0x54464432u)}};
-            if(SendInput(1,new[]{item},size)==1) { error=""; return true; }
+            sendBuffer[0]=new Input{Type=0,Mouse=new MouseInput{Dx=x,Dy=y,Flags=flags,ExtraInfo=new UIntPtr(0x54464432u)}};
+            if(SendInput(1,sendBuffer,size)==1) { error=""; return true; }
             error="SendInput failed (Windows error "+Marshal.GetLastWin32Error()+"). Check target app permissions.";
             return false;
         }
@@ -262,7 +264,11 @@ namespace TouchpadMonitor {
     internal sealed class DragController {
         private readonly IMouseOutput mouse;
         private readonly Action<string> log;
-        private readonly Dictionary<uint,PointD> previous=new Dictionary<uint,PointD>();
+        private readonly Dictionary<uint,PointD> previous=new Dictionary<uint,PointD>(3);
+        private readonly Dictionary<uint,PointD> current=new Dictionary<uint,PointD>(3);
+        private readonly List<Contact> active=new List<Contact>(3);
+        // All frame processing is synchronous on the UI thread. Do not retain borrowed contact buffers.
+        internal bool NeedsFastTick { get { return owned || State==DragState.Ready || State==DragState.Dragging || State==DragState.ReleasePending; } }
         private double readyX,readyY;
         private readonly MotionFilter filter=new MotionFilter();
         private readonly StartRamp startRamp=new StartRamp();
@@ -393,9 +399,14 @@ namespace TouchpadMonitor {
             bool validCorrectionTiming=ScanSamples>priorScanSamples && priorArrival>=0 && now-priorArrival>=0 && now-priorArrival<=35;
             if(traceRow!=null) traceRow.Dt=dt;
             lastFrame=now;
-            if(contacts.Any(c=>!c.Tip.HasValue)) { Lock("Incomplete contact data.",now); return; }
-            var active=contacts.Where(c=>c.Tip==true).ToList();
-            int n=active.Count;
+            // Check all tips before deciding the gesture (even if there are four or more).
+            active.Clear();
+            int n=0;
+            for(int i=0;i<contacts.Count;i++) {
+                Contact c=contacts[i];
+                if(!c.Tip.HasValue) { Lock("Incomplete contact data.",now); return; }
+                if(c.Tip==true) { n++; if(n<=3) active.Add(c); }
+            }
             if(State==DragState.WaitForLift) {
                 if(n==0) Finish("All fingers lifted.",now);
                 return;
@@ -409,10 +420,14 @@ namespace TouchpadMonitor {
                 } else if(State!=DragState.Idle) Finish("Waiting for three fingers.",now);
                 return;
             }
-            if(active.Select(c=>c.Id).Distinct().Count()!=3 || active.Any(c=>!c.X.HasValue || !c.Y.HasValue || c.Confidence==false)) {
-                Lock("Invalid coordinates or uncertain contact; lift all fingers.",now); return;
+            current.Clear();
+            for(int i=0;i<3;i++) {
+                Contact c=active[i];
+                if(current.ContainsKey(c.Id)||!c.X.HasValue||!c.Y.HasValue||c.Confidence==false) {
+                    Lock("Invalid coordinates or uncertain contact; lift all fingers.",now); return;
+                }
+                current.Add(c.Id,new PointD(c.X.Value*scale,c.Y.Value*scale));
             }
-            var current=active.ToDictionary(c=>c.Id,c=>new PointD(c.X.Value*scale,c.Y.Value*scale));
             if(State==DragState.ReleasePending && owned) {
                 if(!mouse.Reanchor()) { Failed("Cursor reanchor failed",now); return; }
                 filter.Reset(); startRamp.Reset(); XCorrection.ResetState(); onsetAt=-1; Anchor(current); Change(DragState.Dragging,"Resumed; new baseline."); return;
@@ -420,12 +435,19 @@ namespace TouchpadMonitor {
             if(State==DragState.Idle) {
                 XCorrection.ResetState(); onsetAt=-1; Anchor(current); Change(DragState.Ready,"Three fingers; waiting for movement."); return;
             }
-            if(previous.Count!=3 || !current.Keys.All(id=>previous.ContainsKey(id))) {
+            if(previous.Count!=3 || !previous.ContainsKey(active[0].Id) ||
+                !previous.ContainsKey(active[1].Id) || !previous.ContainsKey(active[2].Id)) {
                 // ID changes are a new baseline, not a drag jump.
                 Anchor(current); readyX=readyY=0; filter.Reset(); startRamp.Reset(); XCorrection.ResetState(); return;
             }
-            double dx=current.Keys.Average(id=>current[id].X-previous[id].X);
-            double dy=current.Keys.Average(id=>current[id].Y-previous[id].Y);
+            // Preserve the same contact order, deltas and arithmetic as v0.4.5.
+            double dx=0,dy=0;
+            foreach(var pair in current) {
+                PointD old=previous[pair.Key];
+                dx+=pair.Value.X-old.X;
+                dy+=pair.Value.Y-old.Y;
+            }
+            dx/=3; dy/=3;
             if(traceRow!=null) traceRow.Motion=String.Format(CultureInfo.InvariantCulture,"raw_scaled={0:F2},{1:F2}",dx,dy);
             if(Math.Abs(dx)>550 || Math.Abs(dy)>550) {
                 Anchor(current); readyX=readyY=0; filter.Reset(); startRamp.Reset(); XCorrection.ResetState(); log("Ignored abrupt coordinate jump"); return;
@@ -494,7 +516,7 @@ namespace TouchpadMonitor {
             d.Frame(Contacts(3,100),1,10); d.Frame(Contacts(3,140),1,20);
             return d;
         }
-        public static string Run() {
+        public static string Run(bool stress=false) {
             var m=new FakeMouse(); var d=new DragController(m,delegate(string s){});
             d.Frame(Contacts(3,100),1,0); Check(m.Downs==0,"disabled");
             d.Enable(0); d.Frame(Contacts(2,100),1,1); d.Frame(Contacts(2,180),1,2);
@@ -656,6 +678,28 @@ namespace TouchpadMonitor {
             Check(resumeMouse.Downs==1&&resumeDrag.ButtonOwned,"auto-resume fresh gesture");
             resumeDrag.Disable("test",36);
             Check(!resumeMouse.Held,"auto-resume releases");
+            // Exercise reusable frame state across 20,000 gestures, including changing ID order.
+            if(stress) {
+                var stressMouse=new FakeMouse();
+                var stressDrag=new DragController(stressMouse,delegate(string msg){});
+                stressDrag.Mode=MotionMode.Direct; stressDrag.SoftStart=false; stressDrag.Gain=1;
+                stressDrag.Threshold=5; stressDrag.DelayMs=0; stressDrag.Enable(0);
+                var borrowed=Contacts(3,100);
+                long stressNow=0;
+                for(int cycle=0;cycle<20000;cycle++) {
+                    borrowed.Clear();
+                    for(int k=0;k<3;k++) borrowed.Add(new Contact{Id=(uint)k,X=(uint)(100+k*100),Y=400,Tip=true,Confidence=true});
+                    stressDrag.Frame(borrowed,1,stressNow+=7);
+                    Check(stressDrag.NeedsFastTick,"ready uses fast timer");
+                    borrowed.Reverse();
+                    for(int k=0;k<3;k++) { Contact c=borrowed[k]; c.X=c.X.Value+20; borrowed[k]=c; }
+                    stressDrag.Frame(borrowed,1,stressNow+=7);
+                    Check(stressMouse.LastDX==20&&stressMouse.LastDY==0&&stressMouse.Held,"reused frame preserves delta");
+                    borrowed.Clear(); stressDrag.Frame(borrowed,1,stressNow+=7);
+                    Check(!stressMouse.Held&&!stressDrag.NeedsFastTick,"release returns idle timer");
+                }
+                Check(stressMouse.Downs==20000&&stressMouse.Ups==20000&&stressMouse.DX==400000,"long-running frame reuse");
+            }
             return "Gesture and motion self-tests passed (fake mouse, no real input injected).";
         }
     }
