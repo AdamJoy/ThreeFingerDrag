@@ -643,7 +643,7 @@ namespace TouchpadMonitor {
         internal MonitorForm(bool startInTray) {
             initialTray=startInTray;
             drag=new DragController(output,AddDragEvent);
-            Text="ThreeFinger Drag | v0.4.4"+(Program.IsElevated?" (Administrator)":" (Standard)");
+            Text="ThreeFinger Drag | v0.4.5"+(Program.IsElevated?" (Administrator)":" (Standard)");
             ClientSize=new Size(950,440); MinimumSize=new Size(850,475);
             Font=new Font("Segoe UI",10); BackColor=Color.White;
             var root=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=12, Padding=new Padding(18) };
@@ -922,10 +922,10 @@ namespace TouchpadMonitor {
         private void SaveReport() {
             string resumeBeforeSave=resume.Pending+" | blocks="+resume.Blocks+" | state="+drag.State+" | note="+drag.Note;
             StopDrag("Saving diagnostic report.");
-            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v044-report.txt",OverwritePrompt=true}) {
+            using(var dialog=new SaveFileDialog{Filter="Text report (*.txt)|*.txt",FileName="ThreeFingerDrag-v045-report.txt",OverwritePrompt=true}) {
                 if(dialog.ShowDialog(this)!=DialogResult.OK) return;
                 var sb=new StringBuilder();
-                sb.AppendLine("ThreeFinger Drag 0.4.4 diagnostic | "+DateTime.Now.ToString("s"));
+                sb.AppendLine("ThreeFinger Drag 0.4.5 diagnostic | "+DateTime.Now.ToString("s"));
                 sb.AppendLine("Auto-resume: option="+autoResume.Checked+" | successful restores="+resumeSuccesses+" | session notifications="+sessionRegistered);
                 sb.AppendLine("Before save: resume pending="+resumeBeforeSave);
                 sb.AppendLine("Privilege: "+(Program.IsElevated?"Administrator":"Standard"));

@@ -210,7 +210,7 @@ namespace TouchpadMonitor {
     }
 
     // Experimental narrowly scoped workaround for the 04F3:31C0 v2 trace.
-    // Only a coherent group of three x8-quantized, sudden horizontal deltas qualifies.
+    // Entry requires three coherent x8-quantized deltas; continuation can include contacts clipped at the device X boundary.
     // Work on deltas, not absolute coordinates; never replay the removed displacement.
     internal sealed class XAxisCorrection {
         internal const int OnsetMs=250;
@@ -224,17 +224,24 @@ namespace TouchpadMonitor {
         private static bool Quantized(double value,int direction) {
             return direction*value>=48 && value==Math.Truncate(value) && value%8==0;
         }
-        internal double Apply(double rawX,double rawY,double dt,double x1,double x2,double x3,bool validTiming) {
+        internal double Apply(double rawX,double rawY,double dt,double x1,double x2,double x3,bool validTiming,bool edge1=false,bool edge2=false,bool edge3=false) {
             if(!validTiming || dt<4 || dt>12) { ResetState(); return rawX; }
             int direction=Math.Sign(rawX);
             double velocity=rawX/dt;
             double ratio=previousVelocity==0?0:velocity/previousVelocity;
-            bool signature=direction!=0 && Math.Abs(rawX)>=64 && Math.Abs(rawX)<=320 &&
-                Math.Abs(rawX)>=6*Math.Abs(rawY) && Quantized(x1,direction)&&Quantized(x2,direction)&&Quantized(x3,direction);
+            bool signature=direction!=0 && Math.Abs(rawX)>=64 && Math.Abs(rawX)<=550 &&
+                Math.Abs(rawX)>=6*Math.Abs(rawY);
+            bool q1=Quantized(x1,direction), q2=Quantized(x2,direction), q3=Quantized(x3,direction);
+            bool strict=q1&&q2&&q3;
+            // Only an already confirmed burst can tolerate a clipped contact.
+            bool clipped=(q1||q2||q3) &&
+                (q1||(edge1&&direction*x1>=0)) &&
+                (q2||(edge2&&direction*x2>=0)) &&
+                (q3||(edge3&&direction*x3>=0));
             bool newBurst=burstFrames==0 && streak>=2 && Math.Abs(previousVelocity)>=0.75 && ratio>=5.5 && ratio<=14;
             bool continuing=burstFrames>0 && burstFrames<12 && ratio>=3 && ratio<=18;
             double result=rawX;
-            if(!blocked && signature && (newBurst||continuing)) {
+            if(!blocked && signature && ((newBurst&&strict)||(continuing&&(strict||clipped)))) {
                 if(burstFrames==0) Bursts++;
                 burstFrames++;
                 result=rawX/8.0;
@@ -430,7 +437,10 @@ namespace TouchpadMonitor {
                 double x3=current[active[2].Id].X-previous[active[2].Id].X;
                 int priorBursts=XCorrection.Bursts;
                 double original=dx;
-                dx=XCorrection.Apply(dx,dy,dt,x1,x2,x3,validCorrectionTiming);
+                // Only the matching 04F3:31C0 profile reaches this path (logical X 0..3880).
+                double edgeX=dx>0?3880:0;
+                dx=XCorrection.Apply(dx,dy,dt,x1,x2,x3,validCorrectionTiming,
+                    current[active[0].Id].X==edgeX,current[active[1].Id].X==edgeX,current[active[2].Id].X==edgeX);
                 if(XCorrection.Bursts!=priorBursts) log("X-axis correction: x8 burst detected");
                 if(traceRow!=null) traceRow.Motion+=String.Format(CultureInfo.InvariantCulture," corrected={0:F2},{1:F2} xfix={2}",dx,dy,dx!=original?"applied":"pass");
             }
@@ -596,6 +606,30 @@ namespace TouchpadMonitor {
             Check(corrector.Apply(120,0,7,120,112,128,false)==120,"xfix invalid scan interval");
             corrector.ResetSession();
             Check(corrector.Apply(120,0,7,120,112,128,true)==120,"xfix lacks baseline");
+            // Regression: the old 320 cap missed high-speed x8 bursts.
+            corrector.ResetSession();
+            corrector.Apply(32,0,7,31,32,33,true);
+            corrector.Apply(41,0,7,40,41,42,true);
+            Check(Math.Abs(corrector.Apply(469.3333333333,2,7,448,472,488,true)-58.6666666666625)<0.001,"xfix high-speed entry");
+            Check(corrector.Apply(448,0,7,448,440,456,true)==56,"xfix high-speed continuation");
+            Check(Math.Abs(corrector.Apply(253.3333333333,0,7,392,0,368,true,false,true,false)-31.6666666666625)<0.001,"xfix edge-clipped continuation");
+            Check(corrector.Apply(168,0,7,336,0,168,true,false,true,true)==21,"xfix two edge contacts");
+            corrector.ResetSession();
+            corrector.Apply(-30,0,7,-31,-30,-29,true);
+            corrector.Apply(-39,0,7,-40,-39,-38,true);
+            Check(corrector.Apply(-360,0,7,-352,-360,-368,true)==-45,"xfix high-speed left entry");
+            Check(corrector.Apply(-288,0,7,-320,-304,-240,true)==-36,"xfix left continuation");
+            Check(corrector.Apply(-160,0,7,-240,0,-240,true,false,true,false)==-20,"xfix left edge");
+            corrector.ResetSession();
+            corrector.Apply(30,0,7,29,30,31,true);
+            corrector.Apply(40,0,7,39,40,41,true);
+            Check(corrector.Apply(320,0,7,480,0,480,true,false,true,false)==320,"xfix edge cannot initiate burst");
+            corrector.ResetSession();
+            corrector.Apply(30,0,7,29,30,31,true);
+            corrector.Apply(40,0,7,39,40,41,true);
+            Check(corrector.Apply(320,0,7,320,312,328,true)==40,"xfix entry at prior cap");
+            Check(corrector.Apply(384,0,7,384,376,392,true)==48,"xfix crosses prior cap");
+            Check(corrector.Apply(240,0,7,360,0,360,true)==240,"xfix nonedge stalled contact rejected");
             // End-to-end fake mouse test: use raw position increments; after the burst
             // the next raw anchor must not cause a reverse or catch-up jump.
             var fixMouse=new FakeMouse();
